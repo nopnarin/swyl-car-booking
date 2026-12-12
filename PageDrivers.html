@@ -1,0 +1,1227 @@
+<!-- หน้า 5: พนักงานขับรถ (PageDrivers.html) -->
+<script type="text/babel">
+  (function() {
+    const { useState } = React;
+    const {
+      gasRun, VEHICLES, cn, Icon,
+      SATISFACTION_LEVELS, SATISFACTION_TAGS, formatThaiDate, getClientId, DriverQrModal
+    } = window.SWYL;
+
+    function Drivers({ user, adminPin, drivers, bookings, webAppUrl, isLoading, onOpenRatePage, onRefresh }) {
+      const [qrDriver, setQrDriver] = useState(null);
+      const [isModalOpen, setIsModalOpen] = useState(false);
+      const [editingDriver, setEditingDriver] = useState(null);
+      const [name, setName] = useState('');
+      const [phone, setPhone] = useState('');
+      const [photo, setPhoto] = useState('');
+      const [isBackup, setIsBackup] = useState(false);
+      const [selectedVehicles, setSelectedVehicles] = useState([]);
+      const [isSubmitting, setIsSubmitting] = useState(false);
+
+      // Rating & Reviews modal state
+      const [ratingDriver, setRatingDriver] = useState(null);
+      const [score, setScore] = useState(0);
+      const [hoverScore, setHoverScore] = useState(0);
+      const [tags, setTags] = useState([]);
+      const [comment, setComment] = useState('');
+      const [raterName, setRaterName] = useState(() => {
+        try { return localStorage.getItem('swyl_rater_name') || ''; } catch (e) { return ''; }
+      });
+      const [isRating, setIsRating] = useState(false);
+      const [ratingMsg, setRatingMsg] = useState(null);
+
+      const getDriverStatus = (driver) => {
+        const now = new Date();
+        const active = bookings.find(b =>
+          (b.driverId === driver.id || b.driverName === driver.name) &&
+          b.status === 'approved' &&
+          now >= b.start && now <= b.end
+        );
+        return active ? { status: 'busy', label: 'ติดภารกิจ', booking: active } : { status: 'available', label: 'ว่าง', booking: null };
+      };
+
+      const openModal = (driver) => {
+        if (driver) {
+          setEditingDriver(driver);
+          setName(driver.name);
+          setPhone(driver.phone);
+          setPhoto(driver.photo || '');
+          setIsBackup(!!driver.isBackup);
+          setSelectedVehicles(driver.vehicles || []);
+        } else {
+          setEditingDriver(null);
+          setName(''); setPhone(''); setPhoto(''); setIsBackup(false); setSelectedVehicles([]);
+        }
+        setIsModalOpen(true);
+      };
+
+      const openRatingModal = (driver) => {
+        setRatingDriver(driver);
+        setScore(0);
+        setHoverScore(0);
+        setTags([]);
+        setComment('');
+        setRatingMsg(null);
+        if (!raterName && user && user.email) {
+          setRaterName(user.email.split('@')[0]);
+        }
+      };
+
+      const toggleTag = (t) => {
+        setTags(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
+      };
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        setIsSubmitting(true);
+        try {
+          const payload = {
+            name, phone,
+            photo: photo || `https://picsum.photos/seed/${Date.now()}/200/200`,
+            isBackup,
+            vehicles: selectedVehicles
+          };
+          const res = editingDriver
+            ? await gasRun('updateDriver', editingDriver.id, payload, adminPin)
+            : await gasRun('submitDriver', payload, adminPin);
+
+          if (res.success) {
+            setIsModalOpen(false);
+            onRefresh();
+          } else {
+            alert(res.message || 'บันทึกไม่สำเร็จ');
+          }
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      const handleRateSubmit = async (e) => {
+        e.preventDefault();
+        if (!ratingDriver || score < 1) return;
+        setIsRating(true);
+        setRatingMsg(null);
+        try {
+          const finalName = (raterName || '').trim() || (user.email ? user.email.split('@')[0] : 'ผู้รับบริการ');
+          try { if (raterName.trim()) localStorage.setItem('swyl_rater_name', raterName.trim()); } catch (err) {}
+
+          const res = await gasRun(
+            'rateDriver',
+            ratingDriver.id,
+            score,
+            '',
+            comment,
+            tags,
+            finalName,
+            getClientId()
+          );
+          if (res.success) {
+            setRatingMsg({ type: 'success', text: 'บันทึกผลการประเมินเรียบร้อยแล้ว ขอบคุณครับ!' });
+            // Optimistically update current modal driver & refresh full data
+            const newReview = {
+              id: 'tmp_' + Date.now(),
+              score,
+              tags,
+              comment,
+              raterName: finalName,
+              timestamp: new Date().toISOString()
+            };
+            setRatingDriver(prev => prev ? ({
+              ...prev,
+              rating: res.rating !== undefined ? res.rating : prev.rating,
+              ratingCount: res.ratingCount !== undefined ? res.ratingCount : (prev.ratingCount || 0) + 1,
+              recentReviews: [newReview, ...(prev.recentReviews || [])]
+            }) : null);
+            onRefresh();
+          } else {
+            setRatingMsg({ type: 'error', text: res.message || 'ไม่สามารถบันทึกคะแนนได้' });
+          }
+        } catch (err) {
+          setRatingMsg({ type: 'error', text: err.message || 'เกิดข้อผิดพลาด' });
+        } finally {
+          setIsRating(false);
+        }
+      };
+
+      const handleDelete = async (id) => {
+        if (!confirm('ยืนยันการลบข้อมูลพนักงาน?')) return;
+        const res = await gasRun('deleteDriver', id, adminPin);
+        if (res.success) onRefresh();
+        else alert(res.message);
+      };
+
+      const handleMove = async (idx, dir) => {
+        const target = dir === 'up' ? idx - 1 : idx + 1;
+        if (target < 0 || target >= drivers.length) return;
+        const arr = [...drivers];
+        [arr[idx], arr[target]] = [arr[target], arr[idx]];
+        const res = await gasRun('reorderDrivers', arr.map(d => d.id), adminPin);
+        if (res.success) onRefresh();
+      };
+
+      if (isLoading) return <div className="py-20 text-center text-slate-400 font-bold">กำลังโหลดข้อมูลพนักงาน...</div>;
+
+      const previewScore = hoverScore || score;
+      const previewLevel = previewScore ? SATISFACTION_LEVELS[previewScore] : null;
+
+      return (
+        <div className="max-w-6xl mx-auto space-y-8">
+          <div className="flex flex-col md:flex-row justify-between items-center gap-4">
+            <div>
+              <h2 className="text-3xl font-black text-slate-900">พนักงานขับรถ</h2>
+              <p className="text-slate-500 text-sm">แสดงสถานะปัจจุบันและคะแนนประเมินความพึงพอใจแบบเรียลไทม์</p>
+            </div>
+            {user.isAdmin && (
+              <button onClick={() => openModal(null)} className="px-6 py-3.5 bg-slate-900 text-white rounded-2xl font-bold text-sm hover:bg-brand-primary flex items-center gap-2">
+                <Icon name="Plus" className="w-4 h-4" /> เพิ่มพนักงาน
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            {drivers.map((d, idx) => {
+              const st = getDriverStatus(d);
+              return (
+                <div key={d.id} className="bg-white rounded-[2.5rem] p-6 border border-slate-100 shadow-lg text-center relative flex flex-col justify-between">
+                  <div>
+                    {user.isAdmin && (
+                      <div className="flex justify-end gap-1 mb-2">
+                        <button onClick={() => handleMove(idx, 'up')} disabled={idx === 0} className="p-1.5 text-slate-400 hover:text-slate-900 disabled:opacity-30"><Icon name="ChevronUp" className="w-4 h-4" /></button>
+                        <button onClick={() => handleMove(idx, 'down')} disabled={idx === drivers.length - 1} className="p-1.5 text-slate-400 hover:text-slate-900 disabled:opacity-30"><Icon name="ChevronDown" className="w-4 h-4" /></button>
+                        <button onClick={() => openModal(d)} className="p-1.5 text-slate-400 hover:text-brand-primary"><Icon name="Edit2" className="w-4 h-4" /></button>
+                        <button onClick={() => handleDelete(d.id)} className="p-1.5 text-slate-400 hover:text-red-500"><Icon name="Trash2" className="w-4 h-4" /></button>
+                      </div>
+                    )}
+
+                    <img src={d.photo || `https://picsum.photos/seed/${d.id}/200/200`} alt={d.name} className="w-24 h-24 rounded-3xl object-cover mx-auto mb-4 border-4 border-slate-50 shadow" />
+
+                    <div className="mb-3 flex flex-wrap justify-center gap-1.5">
+                      <span className={cn("px-3 py-1 rounded-full text-[11px] font-black", st.status === 'available' ? "bg-emerald-50 text-emerald-600" : "bg-amber-50 text-amber-600")}>
+                        {st.label}
+                      </span>
+                    </div>
+                    {st.status === 'busy' && st.booking && (
+                      <p className="text-[11px] font-bold text-slate-500 mb-2 truncate">ไป: {st.booking.destination}</p>
+                    )}
+
+                    <h3 className="text-lg font-black text-slate-900">{d.name}</h3>
+                    <p className="text-xs text-slate-400 font-bold mb-3">
+                      พนักงานขับรถยนต์ {d.isBackup && <span className="text-amber-600">(สำรอง)</span>}
+                    </p>
+
+                    {d.vehicles && d.vehicles.length > 0 && (
+                      <div className="flex flex-wrap justify-center gap-1 mb-3">
+                        {d.vehicles.map(v => <span key={v} className="px-2 py-0.5 bg-slate-100 text-slate-500 rounded-md text-[10px] font-bold">{v}</span>)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-3 mt-2">
+                    <button
+                      type="button"
+                      onClick={() => openRatingModal(d)}
+                      className="w-full p-3 rounded-2xl bg-amber-50/80 hover:bg-amber-100 border border-amber-100 transition-colors"
+                    >
+                      <div className="flex items-center justify-center gap-1 mb-1">
+                        {[1, 2, 3, 4, 5].map(s => (
+                          <span key={s} className={cn("text-base", (d.rating || 0) >= s - 0.3 ? "text-amber-400" : "text-slate-300")}>★</span>
+                        ))}
+                        <span className="ml-1 text-sm font-black text-slate-900">{(d.rating || 0).toFixed(1)}</span>
+                      </div>
+                      <p className="text-[11px] font-bold text-amber-700">
+                        {(d.ratingCount || 0) > 0
+                          ? `${d.ratingCount} รีวิว · กดเพื่อให้คะแนน / ดูรีวิว`
+                          : 'ยังไม่มีคะแนน · กดเพื่อให้ดาว'}
+                      </p>
+                    </button>
+
+                    <div className="flex gap-2">
+                      <a href={`tel:${d.phone}`} className="flex-1 py-3 bg-slate-900 text-white rounded-2xl font-bold text-sm hover:bg-brand-primary transition-colors">
+                        {d.phone}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setQrDriver(d)}
+                        title="สร้าง QR Code ให้คะแนน พขร."
+                        className="px-3.5 py-3 bg-slate-100 text-slate-700 rounded-2xl font-bold text-xs hover:bg-brand-primary hover:text-white transition-colors inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Icon name="QrCode" className="w-4 h-4" />
+                        <span>QR</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Driver Rating & Reviews Modal */}
+          {ratingDriver && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => !isRating && setRatingDriver(null)} />
+              <div className="relative bg-white rounded-[2.5rem] p-6 md:p-8 max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl">
+                <button onClick={() => !isRating && setRatingDriver(null)} className="absolute top-6 right-6 text-slate-400 hover:text-slate-900">
+                  <Icon name="X" className="w-6 h-6" />
+                </button>
+
+                {/* Header */}
+                <div className="flex flex-col sm:flex-row items-center gap-4 pb-5 border-b border-slate-100">
+                  <img src={ratingDriver.photo || `https://picsum.photos/seed/${ratingDriver.id}/200/200`} alt={ratingDriver.name} className="w-16 h-16 rounded-2xl object-cover border-2 border-slate-100" />
+                  <div className="flex-1 text-center sm:text-left">
+                    <span className="inline-block px-2.5 py-0.5 bg-amber-100 text-amber-700 rounded-full text-[10px] font-black mb-1">ประเมินความพึงพอใจในการให้บริการ</span>
+                    <h3 className="text-xl font-black text-slate-900">{ratingDriver.name}</h3>
+                    <button
+                      type="button"
+                      onClick={() => setQrDriver(ratingDriver)}
+                      className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-bold transition-colors"
+                    >
+                      <Icon name="QrCode" className="w-3.5 h-3.5" />
+                      QR ให้คะแนน
+                    </button>
+                  </div>
+                  <div className="bg-slate-900 text-white px-5 py-3 rounded-2xl text-center">
+                    <p className="text-2xl font-black text-amber-400">★ {(ratingDriver.rating || 0).toFixed(1)}</p>
+                    <p className="text-[11px] text-slate-300 font-bold">{ratingDriver.ratingCount || 0} รีวิว</p>
+                  </div>
+                </div>
+
+                {/* Breakdown */}
+                {(ratingDriver.ratingCount || 0) > 0 && ratingDriver.ratingBreakdown && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-4 border-b border-slate-100">
+                    <div className="space-y-1.5">
+                      {[5,4,3,2,1].map(s => {
+                        const cnt = (ratingDriver.ratingBreakdown && ratingDriver.ratingBreakdown[s]) || 0;
+                        const total = ratingDriver.ratingCount || 1;
+                        const pct = Math.round((cnt / total) * 100);
+                        return (
+                          <div key={s} className="flex items-center gap-2 text-xs font-bold">
+                            <span className="w-7 text-slate-600">{s} ★</span>
+                            <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
+                              <div className="h-full bg-amber-400 rounded-full" style={{ width: pct + '%' }} />
+                            </div>
+                            <span className="w-6 text-right text-slate-400">{cnt}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div>
+                      <p className="text-xs font-black text-slate-500 mb-2">จุดเด่นที่ได้รับคำชม</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(ratingDriver.tagCounts || {}).sort((a,b) => b[1] - a[1]).map(([t, c]) => (
+                          <span key={t} className="px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded-xl text-xs font-bold">
+                            {t} ({c})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Rating Form */}
+                <form onSubmit={handleRateSubmit} className="py-5 space-y-4 border-b border-slate-100">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="font-black text-slate-900">ให้คะแนนความพึงพอใจของคุณ</h4>
+                    {previewLevel && (
+                      <span className={cn("px-3 py-1 rounded-full text-xs font-black border", previewLevel.badge)}>
+                        {previewScore} ดาว · {previewLevel.label}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="p-4 bg-slate-50 rounded-2xl text-center">
+                    <div className="flex items-center justify-center gap-2" onMouseLeave={() => setHoverScore(0)}>
+                      {[1,2,3,4,5].map(s => (
+                        <button
+                          key={s}
+                          type="button"
+                          onMouseEnter={() => setHoverScore(s)}
+                          onClick={() => setScore(s)}
+                          className="text-3xl px-1 hover:scale-125 transition-transform"
+                        >
+                          <span className={previewScore >= s ? 'text-amber-400' : 'text-slate-300'}>★</span>
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-xs font-bold text-slate-400 mt-1">
+                      {previewLevel ? `ระดับความพึงพอใจ: ${previewLevel.label}` : 'แตะที่ดาวเพื่อให้คะแนน 1 - 5 ดาว'}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-black text-slate-500 mb-2">ความประทับใจ (เลือกได้มากกว่า 1 ข้อ)</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SATISFACTION_TAGS.map(t => {
+                        const active = tags.includes(t);
+                        return (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => toggleTag(t)}
+                            className={cn(
+                              "px-3 py-1.5 rounded-xl text-xs font-bold border transition-all",
+                              active ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200"
+                            )}
+                          >
+                            {active ? '✓ ' : '+ '}{t}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3">
+                    <input
+                      type="text"
+                      value={raterName}
+                      onChange={e => setRaterName(e.target.value)}
+                      placeholder="ชื่อผู้ประเมิน (ไม่บังคับ)"
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-bold outline-none focus:border-brand-primary"
+                    />
+                    <textarea
+                      value={comment}
+                      onChange={e => setComment(e.target.value)}
+                      placeholder="ข้อเสนอแนะหรือคำชมเพิ่มเติม... (ไม่บังคับ)"
+                      rows="2"
+                      className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-bold outline-none focus:border-brand-primary"
+                    />
+                  </div>
+
+                  {ratingMsg && (
+                    <div className={cn(
+                      "p-3 rounded-xl text-xs font-bold",
+                      ratingMsg.type === 'success' ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-red-50 text-red-600 border border-red-200"
+                    )}>
+                      {ratingMsg.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isRating || score === 0}
+                    className="w-full py-3.5 bg-slate-900 text-white rounded-2xl font-black text-sm hover:bg-brand-primary disabled:opacity-40 transition-colors"
+                  >
+                    {isRating ? 'กำลังบันทึก...' : 'ส่งผลการประเมินความพึงพอใจ'}
+                  </button>
+                </form>
+
+                {/* Recent Reviews */}
+                <div className="pt-4 space-y-3">
+                  <h4 className="font-black text-slate-900 text-sm">ความคิดเห็นล่าสุด ({(ratingDriver.recentReviews || []).length})</h4>
+                  {(!ratingDriver.recentReviews || ratingDriver.recentReviews.length === 0) ? (
+                    <p className="text-xs text-slate-400 font-bold text-center py-4 bg-slate-50 rounded-xl">ยังไม่มีรีวิวสำหรับพนักงานท่านนี้</p>
+                  ) : (
+                    <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
+                      {ratingDriver.recentReviews.map(r => (
+                        <div key={r.id} className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 space-y-1.5">
+                          <div className="flex justify-between items-center text-xs">
+                            <span className="font-black text-slate-900">
+                              {r.raterName || 'ผู้รับบริการ'}{' '}
+                              <span className="text-amber-500 ml-1">{'★'.repeat(Math.round(r.score || 0))}</span>
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-400">{r.timestamp ? formatThaiDate(r.timestamp) : ''}</span>
+                          </div>
+                          {r.tags && r.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {r.tags.map(t => (
+                                <span key={t} className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-[10px] font-bold text-slate-600">{t}</span>
+                              ))}
+                            </div>
+                          )}
+                          {r.comment && <p className="text-xs text-slate-700 font-medium">{r.comment}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isModalOpen && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setIsModalOpen(false)} />
+              <div className="relative bg-white rounded-[2.5rem] p-8 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-2xl">
+                <h3 className="text-2xl font-black text-slate-900 mb-6">{editingDriver ? 'แก้ไขข้อมูลพนักงาน' : 'เพิ่มพนักงานขับรถ'}</h3>
+                <form onSubmit={handleSubmit} className="space-y-4">
+                  <input required value={name} onChange={e => setName(e.target.value)} placeholder="ชื่อ-นามสกุล" className="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 font-bold" />
+                  <input required value={phone} onChange={e => setPhone(e.target.value)} placeholder="เบอร์โทรศัพท์" className="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 font-bold" />
+                  <input value={photo} onChange={e => setPhoto(e.target.value)} placeholder="URL รูปภาพ (ไม่บังคับ)" className="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 font-bold" />
+                  <label className="flex items-center justify-between p-4 bg-slate-50 rounded-xl cursor-pointer">
+                    <span className="text-sm font-bold text-slate-800">พนักงานขับรถสำรอง</span>
+                    <input type="checkbox" checked={isBackup} onChange={e => setIsBackup(e.target.checked)} className="w-5 h-5" />
+                  </label>
+                  <div>
+                    <p className="text-xs font-bold text-slate-500 mb-2">รถที่ชำนาญการขับขี่</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {VEHICLES.map(v => (
+                        <button
+                          key={v.id}
+                          type="button"
+                          onClick={() => setSelectedVehicles(prev => prev.includes(v.name) ? prev.filter(x => x !== v.name) : [...prev, v.name])}
+                          className={cn("py-2.5 px-3 rounded-xl text-xs font-bold border", selectedVehicles.includes(v.name) ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-500 border-slate-200")}
+                        >
+                          {v.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex gap-3 pt-2">
+                    <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-3 bg-slate-100 rounded-xl font-bold text-sm">ยกเลิก</button>
+                    <button type="submit" disabled={isSubmitting} className="flex-1 py-3 bg-slate-900 text-white rounded-xl font-bold text-sm disabled:opacity-50">
+                      {isSubmitting ? 'กำลังบันทึก...' : 'บันทึกข้อมูล'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {DriverQrModal && (
+            <DriverQrModal
+              driver={qrDriver}
+              webAppUrl={webAppUrl}
+              onClose={() => setQrDriver(null)}
+              onOpenRatePage={onOpenRatePage}
+            />
+          )}
+        </div>
+      );
+    }
+
+    function DriverTripPage({ bookings, drivers, isLoading, initialBookingId, onSelectBookingId, onBackHome, onRefresh }) {
+      const { useState: useSt, useEffect: useEf, useMemo: useMem } = React;
+      const { getDriverPhone: resolvePhone, getBookingStatusMeta: statusMetaFn, formatTimeHM: fmtTime } = window.SWYL;
+
+      const parseMile = (val) => {
+        const cleaned = String(val || '').replace(/[^\d.]/g, '');
+        if (!cleaned) return null;
+        const num = parseFloat(cleaned);
+        return isFinite(num) ? num : null;
+      };
+
+      const approvedBookings = useMem(() =>
+        (bookings || [])
+          .filter(b => b.status === 'approved')
+          .sort((a, b) => new Date(b.start).getTime() - new Date(a.start).getTime()),
+        [bookings]
+      );
+
+      const selectedBooking = useMem(() => {
+        if (initialBookingId) {
+          return (bookings || []).find(b => String(b.id) === String(initialBookingId)) || null;
+        }
+        return approvedBookings[0] || null;
+      }, [bookings, approvedBookings, initialBookingId]);
+
+      const [startMile, setStartMile] = useSt('');
+      const [endMile, setEndMile] = useSt('');
+      const [distance, setDistance] = useSt('');
+      const [savingMode, setSavingMode] = useSt(null);
+      const [feedback, setFeedback] = useSt(null);
+
+      useEf(() => {
+        if (!selectedBooking) {
+          setStartMile('');
+          setEndMile('');
+          setDistance('');
+          return;
+        }
+        setStartMile(selectedBooking.startMile || '');
+        setEndMile(selectedBooking.endMile || '');
+        setDistance(selectedBooking.distance || '');
+        setFeedback(null);
+      }, [selectedBooking && selectedBooking.id, selectedBooking && selectedBooking.startMile, selectedBooking && selectedBooking.endMile, selectedBooking && selectedBooking.distance]);
+
+      const handleMileChange = (field, val) => {
+        const nextStart = field === 'startMile' ? val : startMile;
+        const nextEnd = field === 'endMile' ? val : endMile;
+        if (field === 'startMile') setStartMile(val);
+        else setEndMile(val);
+
+        const s = parseMile(nextStart);
+        const e = parseMile(nextEnd);
+        if (s !== null && e !== null && e >= s) {
+          setDistance(String(Math.round((e - s) * 100) / 100));
+        } else if (!String(nextStart || '').trim() || !String(nextEnd || '').trim()) {
+          setDistance('');
+        }
+      };
+
+      const handleSave = async (mode) => {
+        if (!selectedBooking || !selectedBooking.id) return;
+        setFeedback(null);
+
+        const cleanStart = String(startMile || '').trim();
+        const cleanEnd = String(endMile || '').trim();
+        const cleanDist = String(distance || '').trim();
+
+        if (mode === 'start' && !cleanStart) {
+          setFeedback({ type: 'error', text: 'กรุณากรอกเลขไมล์ก่อนเดินทาง' });
+          return;
+        }
+        if (mode === 'end' && !cleanEnd) {
+          setFeedback({ type: 'error', text: 'กรุณากรอกเลขไมล์หลังเดินทาง' });
+          return;
+        }
+        if (mode === 'all' && !cleanStart && !cleanEnd && !cleanDist) {
+          setFeedback({ type: 'error', text: 'กรุณากรอกข้อมูลอย่างน้อย 1 ช่องก่อนบันทึก' });
+          return;
+        }
+
+        const sNum = parseMile(cleanStart);
+        const eNum = parseMile(cleanEnd);
+        if (sNum !== null && eNum !== null && eNum < sNum) {
+          setFeedback({ type: 'error', text: 'เลขไมล์หลังเดินทางต้องมากกว่าหรือเท่ากับเลขไมล์ก่อนเดินทาง' });
+          return;
+        }
+
+        setSavingMode(mode);
+        try {
+          const payload = mode === 'start'
+            ? { startMile: cleanStart }
+            : mode === 'end'
+              ? { endMile: cleanEnd, distance: cleanDist }
+              : { startMile: cleanStart, endMile: cleanEnd, distance: cleanDist };
+          const res = await gasRun('updateDriverMileagePublic', selectedBooking.id, payload);
+          if (res && res.success) {
+            if (res.distance !== undefined) setDistance(res.distance);
+            let msg = res.message || 'บันทึกข้อมูลเรียบร้อยแล้ว';
+            if (mode === 'start' && !selectedBooking.endMile && !cleanEnd) {
+              msg = 'บันทึกเลขไมล์ก่อนเดินทางเรียบร้อยแล้ว สามารถกลับมากรอกเลขไมล์หลังเดินทางภายหลังได้ครับ';
+            } else if (res.distance) {
+              msg = `บันทึกเลขไมล์เรียบร้อยแล้ว (ระยะทางรวม ${res.distance} กม.)`;
+            }
+            setFeedback({ type: 'success', text: msg });
+            if (onRefresh) onRefresh();
+          } else {
+            setFeedback({ type: 'error', text: (res && res.message) || 'ไม่สามารถบันทึกข้อมูลได้' });
+          }
+        } catch (err) {
+          setFeedback({ type: 'error', text: (err && err.message) || 'เกิดข้อผิดพลาดในการบันทึกข้อมูล' });
+        } finally {
+          setSavingMode(null);
+        }
+      };
+
+      if (isLoading) {
+        return (
+          <div className="max-w-2xl mx-auto py-16 text-center text-slate-500 font-bold">
+            กำลังโหลดข้อมูลการเดินทาง...
+          </div>
+        );
+      }
+
+      const driverPhone = selectedBooking ? resolvePhone(drivers, selectedBooking) : '';
+      const statusMeta = selectedBooking ? statusMetaFn(selectedBooking.status) : null;
+      const hasSavedStart = Boolean(selectedBooking && selectedBooking.startMile);
+      const hasSavedEnd = Boolean(selectedBooking && selectedBooking.endMile);
+      const isApproved = selectedBooking && selectedBooking.status === 'approved';
+
+      return (
+        <div className="max-w-2xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={onBackHome}
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-sm"
+            >
+              <Icon name="ArrowLeft" className="w-4 h-4" />
+              กลับหน้าหลัก
+            </button>
+
+            {approvedBookings.length > 0 && (
+              <div className="flex-1 min-w-[220px] max-w-sm">
+                <select
+                  value={(selectedBooking && selectedBooking.id) || ''}
+                  onChange={e => onSelectBookingId(e.target.value || null)}
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 outline-none shadow-sm"
+                >
+                  <option value="">-- เลือกรายการเดินทางที่อนุมัติแล้ว --</option>
+                  {approvedBookings.map(b => (
+                    <option key={b.id} value={b.id}>
+                      {formatThaiDate(b.start)} · {b.requester} → {b.destination}
+                      {b.startMile && b.endMile ? ' ✓ ครบ' : b.startMile ? ' (มีไมล์ก่อน)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {!selectedBooking ? (
+            <div className="bg-white rounded-[2rem] p-8 border border-slate-100 shadow-xl text-center space-y-3">
+              <h2 className="text-xl font-black text-slate-900">ไม่พบรายการเดินทางที่เลือก</h2>
+              <p className="text-sm text-slate-500 font-medium">
+                {initialBookingId
+                  ? `ไม่พบข้อมูลคำขอรหัส ${initialBookingId} หรือรายการยังไม่ได้รับการอนุมัติ`
+                  : 'กรุณาเลือกรายการเดินทางที่อนุมัติแล้วจากตัวเลือกด้านบน'}
+              </p>
+            </div>
+          ) : (
+            <div className="bg-white rounded-[2.25rem] border border-slate-100 shadow-xl overflow-hidden">
+              <div className="bg-gradient-to-r from-[#2E7D32] to-[#4CAF50] p-6 md:p-7 text-white">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/20 text-white text-[11px] font-black">
+                    บันทึกข้อมูล พขร. และระยะทาง
+                  </span>
+                  {statusMeta && (
+                    <span className="px-3 py-1 rounded-full bg-white text-emerald-800 text-[11px] font-black">
+                      {statusMeta.label}
+                    </span>
+                  )}
+                </div>
+                <h2 className="text-xl md:text-2xl font-black leading-snug">
+                  {selectedBooking.origin || '-'} → {selectedBooking.destination}
+                </h2>
+                <p className="text-emerald-100 text-xs font-bold mt-1">
+                  รหัสคำขอ: {selectedBooking.id}
+                </p>
+              </div>
+
+              <div className="p-6 md:p-8 space-y-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-100 text-xs">
+                  <div>
+                    <span className="text-slate-400 font-bold block">ผู้ขอใช้รถ</span>
+                    <span className="font-black text-slate-900 text-sm">{selectedBooking.requester}</span>
+                    {selectedBooking.contact && (
+                      <a href={`tel:${selectedBooking.contact}`} className="mt-1 inline-flex items-center gap-1 text-emerald-700 font-bold hover:underline block">
+                        <Icon name="Phone" className="w-3 h-3" />
+                        {selectedBooking.contact}
+                      </a>
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block">รถและพนักงานขับรถ</span>
+                    <span className="font-black text-slate-900 text-sm">{selectedBooking.vehicles}</span>
+                    {selectedBooking.driverName && (
+                      <p className="text-emerald-700 font-bold mt-0.5">
+                        พขร.: {selectedBooking.driverName}{driverPhone ? ` (${driverPhone})` : ''}
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block">วันเวลาเดินทาง</span>
+                    <span className="font-bold text-slate-800 block">ไป: {formatThaiDate(selectedBooking.start)} {fmtTime(selectedBooking.start)} น.</span>
+                    <span className="font-bold text-slate-800 block">กลับ: {formatThaiDate(selectedBooking.end)} {fmtTime(selectedBooking.end)} น.</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 font-bold block">วัตถุประสงค์</span>
+                    <span className="font-bold text-slate-800">{selectedBooking.purpose || '-'}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className={cn("p-3.5 rounded-2xl border", hasSavedStart ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-amber-50 border-amber-200 text-amber-800")}>
+                    <div className="text-[11px] font-black">{hasSavedStart ? '✓ เลขไมล์ก่อนเดินทาง' : '⏳ เลขไมล์ก่อนเดินทาง'}</div>
+                    <p className="text-base font-black mt-1">{hasSavedStart ? `${selectedBooking.startMile} กม.` : 'ยังไม่ได้กรอก'}</p>
+                  </div>
+                  <div className={cn("p-3.5 rounded-2xl border", hasSavedEnd ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-amber-50 border-amber-200 text-amber-800")}>
+                    <div className="text-[11px] font-black">{hasSavedEnd ? '✓ เลขไมล์หลังเดินทาง' : '⏳ เลขไมล์หลังเดินทาง'}</div>
+                    <p className="text-base font-black mt-1">{hasSavedEnd ? `${selectedBooking.endMile} กม.` : 'ยังไม่ได้กรอก'}</p>
+                  </div>
+                </div>
+
+                {!isApproved && (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-800">
+                    รายการนี้ยังไม่ได้รับการอนุมัติ จึงยังไม่สามารถบันทึกเลขไมล์ได้
+                  </div>
+                )}
+
+                {feedback && (
+                  <div className={cn("p-4 rounded-2xl border text-xs font-bold", feedback.type === 'success' ? "bg-emerald-50 border-emerald-200 text-emerald-800" : "bg-red-50 border-red-200 text-red-700")}>
+                    {feedback.text}
+                  </div>
+                )}
+
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/60 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-black text-slate-700">1. เลขไมล์ก่อนเดินทาง (กม.)</label>
+                      <button
+                        type="button"
+                        disabled={!isApproved || savingMode !== null}
+                        onClick={() => handleSave('start')}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-black hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {savingMode === 'start' ? 'กำลังบันทึก...' : 'บันทึกเฉพาะก่อนเดินทาง'}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      disabled={!isApproved || savingMode !== null}
+                      value={startMile}
+                      onChange={e => handleMileChange('startMile', e.target.value)}
+                      placeholder="กรอกเลขไมล์หน้าปัดก่อนออกเดินทาง เช่น 125400"
+                      className="w-full px-4 py-3 rounded-xl bg-white border border-slate-200 text-base font-black text-slate-900 outline-none"
+                    />
+                  </div>
+
+                  <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/60 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-black text-slate-700">2. เลขไมล์หลังเดินทาง (กม.)</label>
+                      <button
+                        type="button"
+                        disabled={!isApproved || savingMode !== null}
+                        onClick={() => handleSave('end')}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-black hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {savingMode === 'end' ? 'กำลังบันทึก...' : 'บันทึกเฉพาะหลังเดินทาง'}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      disabled={!isApproved || savingMode !== null}
+                      value={endMile}
+                      onChange={e => handleMileChange('endMile', e.target.value)}
+                      placeholder="กลับมากรอกเลขไมล์หลังเสร็จภารกิจ เช่น 125580"
+                      className="w-full px-4 py-3 rounded-xl bg-white border border-slate-200 text-base font-black text-slate-900 outline-none"
+                    />
+                  </div>
+
+                  <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-2">
+                    <label className="block text-xs font-black text-slate-700">ระยะทางรวม (กม.)</label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      disabled={!isApproved || savingMode !== null}
+                      value={distance}
+                      onChange={e => setDistance(e.target.value)}
+                      placeholder="คำนวณอัตโนมัติเมื่อกรอกครบทั้งก่อน-หลัง หรือระบุเอง"
+                      className="w-full px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-base font-black text-slate-900 outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!isApproved || savingMode !== null}
+                    onClick={() => handleSave('all')}
+                    className="w-full py-4 bg-slate-900 text-white rounded-2xl font-black text-sm hover:bg-[#2E7D32] disabled:opacity-50 shadow-lg"
+                  >
+                    {savingMode === 'all' ? 'กำลังบันทึกข้อมูล...' : 'บันทึกข้อมูลเลขไมล์และระยะทาง'}
+                  </button>
+
+                  {selectedBooking.type3PdfUrl && (
+                    <a
+                      href={selectedBooking.type3PdfUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-3 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-2xl font-bold text-xs hover:bg-emerald-100 inline-flex items-center justify-center gap-2"
+                    >
+                      <Icon name="FileText" className="w-4 h-4" />
+                      เปิดเอกสารแบบที่ ๓ (PDF)
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function DriverRatePage({ drivers, user, webAppUrl, isLoading, initialDriverId, onSelectDriverId, onBackDrivers, onRefresh }) {
+      const { useState: useSt, useEffect: useEf, useMemo: useMem } = React;
+
+      const activeDriver = useMem(() => {
+        if (!Array.isArray(drivers) || drivers.length === 0) return null;
+        if (initialDriverId) {
+          const matched = drivers.find(d => String(d.id) === String(initialDriverId));
+          if (matched) return matched;
+        }
+        return drivers[0];
+      }, [drivers, initialDriverId]);
+
+      const [score, setScore] = useSt(0);
+      const [hoverScore, setHoverScore] = useSt(0);
+      const [tags, setTags] = useSt([]);
+      const [raterName, setRaterName] = useSt(() => {
+        try { return localStorage.getItem('swyl_rater_name') || ''; } catch (e) { return ''; }
+      });
+      const [comment, setComment] = useSt('');
+      const [isSubmitting, setIsSubmitting] = useSt(false);
+      const [feedback, setFeedback] = useSt(null);
+      const [submittedDone, setSubmittedDone] = useSt(false);
+      const [localReview, setLocalReview] = useSt(null);
+      const [qrDriver, setQrDriver] = useSt(null);
+
+      useEf(() => {
+        if (!raterName && user && user.email) {
+          setRaterName(user.email.split('@')[0]);
+        }
+      }, [user && user.email]);
+
+      useEf(() => {
+        setScore(0);
+        setHoverScore(0);
+        setTags([]);
+        setComment('');
+        setFeedback(null);
+        setSubmittedDone(false);
+        setLocalReview(null);
+      }, [activeDriver && activeDriver.id]);
+
+      const toggleTag = (t) => {
+        setTags(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
+      };
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!activeDriver) return;
+        if (score < 1 || score > 5) {
+          setFeedback({ type: 'error', text: 'กรุณาแตะเลือกจำนวนดาว (1-5 ดาว) ก่อนส่งคะแนน' });
+          return;
+        }
+
+        setIsSubmitting(true);
+        setFeedback(null);
+        try {
+          const cleanName = (raterName || '').trim();
+          try { if (cleanName) localStorage.setItem('swyl_rater_name', cleanName); } catch (err) {}
+          const finalName = cleanName || (user && user.email ? user.email.split('@')[0] : 'ผู้รับบริการ');
+
+          const res = await gasRun(
+            'rateDriver',
+            activeDriver.id,
+            score,
+            '',
+            comment,
+            tags,
+            finalName,
+            getClientId()
+          );
+
+          if (res && res.success) {
+            setLocalReview({
+              id: 'tmp_' + Date.now(),
+              score,
+              tags,
+              comment,
+              raterName: finalName,
+              timestamp: new Date().toISOString(),
+              newRating: res.rating,
+              newRatingCount: res.ratingCount
+            });
+            setSubmittedDone(true);
+            setFeedback({ type: 'success', text: 'บันทึกคะแนนประเมินเรียบร้อยแล้ว ขอบคุณสำหรับความคิดเห็นครับ!' });
+            if (onRefresh) onRefresh();
+          } else {
+            setFeedback({ type: 'error', text: (res && res.message) || 'ไม่สามารถบันทึกคะแนนได้' });
+          }
+        } catch (err) {
+          setFeedback({ type: 'error', text: (err && err.message) || 'เกิดข้อผิดพลาดในการส่งคะแนน' });
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      if (isLoading) {
+        return (
+          <div className="max-w-xl mx-auto py-20 text-center text-slate-400 font-bold">
+            กำลังโหลดข้อมูลพนักงานขับรถ...
+          </div>
+        );
+      }
+
+      if (!activeDriver) {
+        return (
+          <div className="max-w-xl mx-auto bg-white rounded-[2.5rem] p-10 border border-slate-100 shadow-xl text-center space-y-4">
+            <h2 className="text-xl font-black text-slate-900">ไม่พบข้อมูลพนักงานขับรถ</h2>
+            <button
+              type="button"
+              onClick={onBackDrivers}
+              className="inline-flex items-center gap-2 px-5 py-3 bg-slate-900 text-white rounded-2xl text-xs font-bold"
+            >
+              <Icon name="ArrowLeft" className="w-4 h-4" />
+              ดูรายชื่อพนักงานทั้งหมด
+            </button>
+          </div>
+        );
+      }
+
+      const previewScore = hoverScore || score;
+      const previewLevel = previewScore ? SATISFACTION_LEVELS[previewScore] : null;
+      const displayRating = (localReview && localReview.newRating !== undefined)
+        ? Number(localReview.newRating)
+        : Number(activeDriver.rating || 0);
+      const displayCount = (localReview && localReview.newRatingCount !== undefined)
+        ? Number(localReview.newRatingCount)
+        : Number(activeDriver.ratingCount || 0);
+      const reviewsList = localReview
+        ? [localReview, ...(activeDriver.recentReviews || [])]
+        : (activeDriver.recentReviews || []);
+
+      return (
+        <div className="max-w-2xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={onBackDrivers}
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-sm"
+            >
+              <Icon name="ArrowLeft" className="w-4 h-4" />
+              พนักงานขับรถทั้งหมด
+            </button>
+
+            <div className="flex items-center gap-2 flex-1 justify-end min-w-[200px]">
+              {drivers.length > 1 && (
+                <select
+                  value={activeDriver.id}
+                  onChange={e => onSelectDriverId(e.target.value)}
+                  className="px-3.5 py-2.5 bg-white border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 outline-none shadow-sm max-w-[210px]"
+                >
+                  {drivers.map(d => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} {d.isBackup ? '(สำรอง)' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                onClick={() => setQrDriver(activeDriver)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-slate-900 text-white rounded-2xl text-xs font-bold hover:bg-brand-primary shadow-sm shrink-0"
+              >
+                <Icon name="QrCode" className="w-4 h-4" />
+                QR Code
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-[2.5rem] border border-slate-100 shadow-xl overflow-hidden">
+            <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-brand-primary p-6 md:p-8 text-white">
+              <div className="flex flex-col sm:flex-row items-center gap-5">
+                <img
+                  src={activeDriver.photo || `https://picsum.photos/seed/${activeDriver.id}/200/200`}
+                  alt={activeDriver.name}
+                  className="w-24 h-24 rounded-3xl object-cover border-4 border-white/20 shadow-lg shrink-0"
+                />
+                <div className="flex-1 text-center sm:text-left space-y-1.5">
+                  <span className="inline-block px-3 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/30 text-[10px] font-black uppercase tracking-widest">
+                    ประเมินความพึงพอใจในการให้บริการ
+                  </span>
+                  <h2 className="text-2xl md:text-3xl font-black leading-tight">{activeDriver.name}</h2>
+                  <p className="text-xs font-bold text-slate-300">
+                    พนักงานขับรถยนต์ {activeDriver.isBackup ? '(สำรอง)' : ''}
+                    {activeDriver.vehicles && activeDriver.vehicles.length > 0 ? ` · ${activeDriver.vehicles.join(', ')}` : ''}
+                  </p>
+                </div>
+                <div className="bg-white/10 backdrop-blur-md border border-white/15 px-5 py-3.5 rounded-3xl text-center shrink-0">
+                  <div className="flex items-center justify-center gap-1.5">
+                    <span className="text-amber-400 text-2xl">★</span>
+                    <span className="text-3xl font-black">{displayRating.toFixed(1)}</span>
+                  </div>
+                  <p className="text-[11px] font-bold text-slate-300 mt-0.5">จาก {displayCount} รีวิว</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-6 md:p-8 space-y-6">
+              {submittedDone ? (
+                <div className="p-6 rounded-3xl bg-emerald-50 border border-emerald-200 text-center space-y-4">
+                  <Icon name="CheckCircle2" className="w-12 h-12 text-emerald-600 mx-auto" />
+                  <div className="space-y-1">
+                    <h3 className="text-lg font-black text-emerald-900">ขอบคุณสำหรับคะแนนประเมินครับ!</h3>
+                    <p className="text-xs font-bold text-emerald-700">
+                      ท่านได้ให้คะแนน {score} ดาว แก่ {activeDriver.name} เรียบร้อยแล้ว
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubmittedDone(false);
+                        setFeedback(null);
+                        setScore(0);
+                        setTags([]);
+                        setComment('');
+                      }}
+                      className="px-5 py-2.5 bg-white border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold hover:bg-emerald-100"
+                    >
+                      แก้ไข / ให้คะแนนอีกครั้ง
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onBackDrivers}
+                      className="px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+                    >
+                      ดูพนักงานทั้งหมด
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleSubmit} className="space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-black text-slate-900 text-base">ให้คะแนนความพึงพอใจของคุณ</h3>
+                    {previewLevel && (
+                      <span className={cn("px-3 py-1 rounded-full text-xs font-black border", previewLevel.badge)}>
+                        {previewScore} ดาว · {previewLevel.label}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col items-center justify-center p-5 bg-slate-50 rounded-3xl border border-slate-100">
+                    <div className="flex items-center gap-2 sm:gap-3" onMouseLeave={() => setHoverScore(0)}>
+                      {[1, 2, 3, 4, 5].map(s => (
+                        <button
+                          key={s}
+                          type="button"
+                          onMouseEnter={() => setHoverScore(s)}
+                          onClick={() => setScore(s)}
+                          disabled={isSubmitting}
+                          className="text-4xl sm:text-5xl px-1 hover:scale-125 active:scale-95 transition-transform focus:outline-none"
+                        >
+                          <span className={previewScore >= s ? 'text-amber-400 drop-shadow-sm' : 'text-slate-300'}>★</span>
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-xs font-bold text-slate-500 mt-2">
+                      {previewLevel ? `ระดับความพึงพอใจ: ${previewLevel.label}` : 'แตะที่รูปดาวเพื่อให้คะแนน 1 - 5 ดาว'}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-black text-slate-500 mb-2">ความประทับใจ (เลือกได้มากกว่า 1 ข้อ)</p>
+                    <div className="flex flex-wrap gap-2">
+                      {SATISFACTION_TAGS.map(t => {
+                        const active = tags.includes(t);
+                        return (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => toggleTag(t)}
+                            disabled={isSubmitting}
+                            className={cn(
+                              "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all",
+                              active ? "bg-slate-900 text-white border-slate-900 shadow-md" : "bg-white text-slate-600 border-slate-200 hover:border-slate-400"
+                            )}
+                          >
+                            {active ? '✓ ' : '+ '}{t}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    <input
+                      type="text"
+                      value={raterName}
+                      onChange={e => setRaterName(e.target.value)}
+                      disabled={isSubmitting}
+                      placeholder="ชื่อผู้ประเมิน (ไม่บังคับ)"
+                      className="w-full px-4 py-3 rounded-2xl border border-slate-200 text-sm font-bold outline-none focus:border-brand-primary"
+                    />
+                    <textarea
+                      value={comment}
+                      onChange={e => setComment(e.target.value)}
+                      disabled={isSubmitting}
+                      placeholder="เขียนข้อเสนอแนะหรือคำชมเพิ่มเติม... (ไม่บังคับ)"
+                      rows="3"
+                      className="w-full px-4 py-3 rounded-2xl border border-slate-200 text-sm font-bold outline-none focus:border-brand-primary"
+                    />
+                  </div>
+
+                  {feedback && (
+                    <div className={cn(
+                      "p-3.5 rounded-2xl text-xs font-bold",
+                      feedback.type === 'success' ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-red-50 text-red-600 border border-red-200"
+                    )}>
+                      {feedback.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || score === 0}
+                    className="w-full py-4 bg-slate-900 text-white rounded-2xl font-black text-sm hover:bg-brand-primary disabled:opacity-40 transition-colors shadow-lg"
+                  >
+                    {isSubmitting ? 'กำลังบันทึกคะแนน...' : 'ส่งคะแนนความพึงพอใจ'}
+                  </button>
+                </form>
+              )}
+
+              {displayCount > 0 && activeDriver.ratingBreakdown && (
+                <div className="pt-5 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-6">
+                  <div className="space-y-2">
+                    <p className="text-xs font-black text-slate-500 mb-2">สัดส่วนคะแนน</p>
+                    {[5, 4, 3, 2, 1].map(s => {
+                      const cnt = (activeDriver.ratingBreakdown && activeDriver.ratingBreakdown[s]) || 0;
+                      const total = activeDriver.ratingCount || 1;
+                      const pct = Math.round((cnt / total) * 100);
+                      return (
+                        <div key={s} className="flex items-center gap-2 text-xs font-bold">
+                          <span className="w-8 text-slate-600">{s} ★</span>
+                          <div className="flex-1 h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                            <div className="h-full bg-amber-400 rounded-full" style={{ width: pct + '%' }} />
+                          </div>
+                          <span className="w-8 text-right text-slate-400">{cnt}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div>
+                    <p className="text-xs font-black text-slate-500 mb-2">จุดเด่นที่ได้รับคำชม</p>
+                    <div className="flex flex-wrap gap-2">
+                      {Object.entries(activeDriver.tagCounts || {}).sort((a, b) => b[1] - a[1]).map(([t, c]) => (
+                        <span key={t} className="px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded-xl text-xs font-bold">
+                          {t} ({c})
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-5 border-t border-slate-100 space-y-3">
+                <h4 className="font-black text-slate-900 text-sm">ความคิดเห็นล่าสุด ({reviewsList.length})</h4>
+                {reviewsList.length === 0 ? (
+                  <p className="text-xs text-slate-400 font-bold text-center py-5 bg-slate-50 rounded-2xl">
+                    ยังไม่มีรีวิวสำหรับพนักงานขับรถท่านนี้ เป็นคนแรกที่ให้คะแนนได้เลย!
+                  </p>
+                ) : (
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                    {reviewsList.map(r => (
+                      <div key={r.id} className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-1.5">
+                        <div className="flex justify-between items-center text-xs">
+                          <span className="font-black text-slate-900">
+                            {r.raterName || 'ผู้รับบริการ'}{' '}
+                            <span className="text-amber-500 ml-1">{'★'.repeat(Math.round(r.score || 0))}</span>
+                          </span>
+                          <span className="text-[10px] font-bold text-slate-400">{r.timestamp ? formatThaiDate(r.timestamp) : ''}</span>
+                        </div>
+                        {r.tags && r.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {r.tags.map(t => (
+                              <span key={t} className="px-2 py-0.5 bg-white border border-slate-200 rounded-lg text-[10px] font-bold text-slate-600">{t}</span>
+                            ))}
+                          </div>
+                        )}
+                        {r.comment && <p className="text-xs text-slate-700 font-medium">{r.comment}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {DriverQrModal && (
+            <DriverQrModal
+              driver={qrDriver}
+              webAppUrl={webAppUrl}
+              onClose={() => setQrDriver(null)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    window.SWYL.Drivers = Drivers;
+    window.SWYL.DriverTripPage = DriverTripPage;
+    window.SWYL.DriverRatePage = DriverRatePage;
+  })();
+</script>

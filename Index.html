@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ระบบขอใช้รถ | โรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@300;400;500;600;700;800;900&family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet" crossorigin="anonymous" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React 18 + Babel -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+
+  <!-- FullCalendar 6 -->
+  <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@fullcalendar/core@6.1.15/locales/th.global.min.js"></script>
+
+  <!-- Chart.js 4 -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+
+  <!-- Export Libraries (PDF / Image) -->
+  <script src="https://cdn.jsdelivr.net/npm/html-to-image@1.11.11/dist/html-to-image.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
+
+  <!-- PDF.js (แสดงตัวอย่าง PDF บน Canvas โดยตรง ไม่ติดบล็อก Chrome ใน iframe) -->
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js"></script>
+
+  <!-- QR Code Generator -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+
+  <!-- โหลดไฟล์ CSS และ Tailwind Config แยก -->
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- ค่าเริ่มต้นจาก GAS Template -->
+  <script>
+    window.__INITIAL_BOOKING_ID__ = "<?= initialBookingId ?>";
+    window.__INITIAL_VIEW__ = "<?= initialView ?>";
+    window.__INITIAL_DRIVER_ID__ = "<?= initialDriverId ?>";
+  </script>
+
+  <!-- โหลดไฟล์ส่วนกลาง และแต่ละหน้าแยกส่วน (แก้ไขเฉพาะหน้าได้ทันที) -->
+  <?!= include('SharedUtils'); ?>
+  <?!= include('PageBooking'); ?>
+  <?!= include('PageStatus'); ?>
+  <?!= include('PageCalendar'); ?>
+  <?!= include('PageHistory'); ?>
+  <?!= include('PageDrivers'); ?>
+  <?!= include('PageStatistics'); ?>
+  <?!= include('PageReports'); ?>
+  <?!= include('PageAdmin'); ?>
+
+  <!-- โครงหน้าหลักของแอป (App Shell + Navigation + Modals) -->
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+    const {
+      gasRun, cn, Icon, addMyBookingId, getMyBookingIds, getBookingStatusMeta,
+      getBookingStatusUrl, copyTextSafe, formatTimeHM,
+      playNotificationChime, canRequestBrowserNotification,
+      requestBrowserNotificationPermission, showBrowserNotification,
+      BookingForm, VehicleStatus, VehicleCalendar, BookingHistory,
+      Drivers, DriverTripPage, DriverRatePage, Statistics, AdminDashboard
+    } = window.SWYL;
+
+    function NavButton({ active, onClick, icon, label, badge }) {
+      return (
+        <button
+          onClick={onClick}
+          className={cn(
+            "relative flex-1 flex items-center justify-center gap-2 py-3 px-3 rounded-2xl text-xs md:text-sm font-bold transition-all whitespace-nowrap",
+            active ? "bg-slate-900 text-white shadow-lg" : "text-slate-500 hover:bg-slate-50 hover:text-slate-800"
+          )}
+        >
+          <Icon name={icon} className="w-4 h-4" />
+          <span className="hidden sm:inline">{label}</span>
+          {badge > 0 && (
+            <span className="ml-1 px-1.5 py-0.5 bg-red-500 text-white text-[10px] rounded-full font-black leading-none">
+              {badge}
+            </span>
+          )}
+        </button>
+      );
+    }
+
+    function App() {
+      const [activeTab, setActiveTab] = useState(() =>
+        window.__INITIAL_VIEW__ === 'driver-trip'
+          ? 'driver-trip'
+          : window.__INITIAL_VIEW__ === 'rate-driver'
+            ? 'rate-driver'
+            : 'booking'
+      );
+      const [isLoading, setIsLoading] = useState(true);
+      const [user, setUser] = useState({ uid: 'guest', email: '', displayName: 'ผู้ใช้งานทั่วไป', isAdmin: false });
+      const [adminPin, setAdminPin] = useState(() => localStorage.getItem('swyl_admin_pin') || '');
+      const [spreadsheetUrl, setSpreadsheetUrl] = useState('');
+      const [webAppUrl, setWebAppUrl] = useState('');
+      const [bookings, setBookings] = useState([]);
+      const [drivers, setDrivers] = useState([]);
+      const [positionVehicles, setPositionVehicles] = useState([]);
+      const [centralVehicles, setCentralVehicles] = useState([]);
+      const [maintenanceLogs, setMaintenanceLogs] = useState([]);
+      const [settings, setSettings] = useState(null);
+
+      const [notification, setNotification] = useState(null);
+      const [copiedModalLink, setCopiedModalLink] = useState(false);
+      const [editingBooking, setEditingBooking] = useState(null);
+      const [selectedBookingId, setSelectedBookingId] = useState(window.__INITIAL_BOOKING_ID__ || null);
+      const [selectedDriverId, setSelectedDriverId] = useState(window.__INITIAL_DRIVER_ID__ || null);
+      const [showAdminModal, setShowAdminModal] = useState(false);
+      const [pinInput, setPinInput] = useState('');
+      const [pinError, setPinError] = useState('');
+      const [adminAlerts, setAdminAlerts] = useState([]);
+      const [liveStatusAlerts, setLiveStatusAlerts] = useState([]);
+      const [showNotifPrompt, setShowNotifPrompt] = useState(() => canRequestBrowserNotification());
+
+      const lastRevRef = useRef('');
+      const seenBookingIdsRef = useRef(new Set());
+      const prevBookingMapRef = useRef(new Map());
+      const recentlySubmittedIdsRef = useRef(new Set());
+      const initialLoadedRef = useRef(false);
+      const isSyncingRef = useRef(false);
+      const lastPollAtRef = useRef(0);
+      const adminPinRef = useRef(adminPin);
+      adminPinRef.current = adminPin;
+      const userRef = useRef(user);
+      userRef.current = user;
+      const alertTimersRef = useRef([]);
+
+      const scheduleAlertCleanup = (fn, ms) => {
+        const id = setTimeout(() => {
+          alertTimersRef.current = alertTimersRef.current.filter(t => t !== id);
+          fn();
+        }, ms);
+        alertTimersRef.current.push(id);
+      };
+
+      const parseIncomingBookings = (rawList) => (rawList || []).map(b => ({
+        ...b,
+        start: new Date(b.start),
+        end: new Date(b.end),
+        timestamp: b.timestamp ? new Date(b.timestamp) : undefined,
+        reviewAt: b.reviewAt ? new Date(b.reviewAt) : undefined
+      }));
+
+      const applyIncomingBookings = (rawList, detectAlerts, effectiveUser) => {
+        const parsed = parseIncomingBookings(rawList);
+        setBookings(parsed);
+
+        if (!detectAlerts || !initialLoadedRef.current) {
+          seenBookingIdsRef.current = new Set(parsed.map(b => b.id).filter(Boolean));
+          const map = new Map();
+          parsed.forEach(b => {
+            if (b.id) map.set(b.id, { status: b.status || 'pending', driverName: b.driverName || '' });
+          });
+          prevBookingMapRef.current = map;
+          initialLoadedRef.current = true;
+          return;
+        }
+
+        const currentUser = effectiveUser || userRef.current;
+        const myIds = getMyBookingIds();
+
+        parsed.forEach(b => {
+          if (!b.id) return;
+          const alreadySeen = seenBookingIdsRef.current.has(b.id);
+          const prev = prevBookingMapRef.current.get(b.id);
+
+          if (!alreadySeen) {
+            seenBookingIdsRef.current.add(b.id);
+            if (currentUser && currentUser.isAdmin && !recentlySubmittedIdsRef.current.has(b.id)) {
+              setAdminAlerts(prevAlerts => {
+                if (prevAlerts.some(a => a.id === b.id)) return prevAlerts;
+                return [b, ...prevAlerts].slice(0, 5);
+              });
+              playNotificationChime('new');
+              showBrowserNotification(
+                'มีการจองรถใหม่!',
+                `${b.requester} • ${b.vehicles} • ${b.destination}`,
+                `new_${b.id}`,
+                () => {
+                  setSelectedBookingId(b.id);
+                  setActiveTab('status');
+                }
+              );
+              scheduleAlertCleanup(() => {
+                setAdminAlerts(prevAlerts => prevAlerts.filter(a => a.id !== b.id));
+              }, 15000);
+            }
+          } else if (prev) {
+            const nextStatus = b.status || 'pending';
+            const nextDriver = b.driverName || '';
+            const statusChanged = prev.status !== nextStatus;
+            const driverChanged = prev.driverName !== nextDriver && Boolean(nextDriver);
+
+            if (statusChanged || driverChanged) {
+              const isMine =
+                myIds.includes(b.id) ||
+                Boolean(currentUser && currentUser.email && b.userEmail && currentUser.email.toLowerCase() === b.userEmail.toLowerCase());
+
+              if (isMine && (nextStatus === 'approved' || nextStatus === 'rejected' || driverChanged)) {
+                const meta = getBookingStatusMeta(nextStatus);
+                const alertKey = `${b.id}_${nextStatus}_${nextDriver}`;
+                const title = driverChanged
+                  ? `มอบหมาย พขร. แล้ว: ${nextDriver}`
+                  : nextStatus === 'approved'
+                    ? 'คำขอใช้รถได้รับการอนุมัติแล้ว'
+                    : 'แจ้งผลการพิจารณาคำขอใช้รถ';
+                const subtitle = `${b.destination} • ${b.vehicles}`;
+
+                setLiveStatusAlerts(prevAlerts => {
+                  if (prevAlerts.some(a => a.key === alertKey)) return prevAlerts;
+                  return [{ key: alertKey, booking: b, title, subtitle, badgeLabel: meta.label, badgeClass: meta.badgeClass }, ...prevAlerts].slice(0, 4);
+                });
+                playNotificationChime('update');
+                showBrowserNotification(
+                  title,
+                  subtitle,
+                  alertKey,
+                  () => {
+                    setSelectedBookingId(b.id);
+                    setActiveTab('status');
+                  }
+                );
+                scheduleAlertCleanup(() => {
+                  setLiveStatusAlerts(prevAlerts => prevAlerts.filter(a => a.key !== alertKey));
+                }, 15000);
+              }
+            }
+          }
+
+          prevBookingMapRef.current.set(b.id, {
+            status: b.status || 'pending',
+            driverName: b.driverName || ''
+          });
+        });
+      };
+
+      const loadAllData = async (pinOverride, detectAlerts = false) => {
+        const currentPin = pinOverride !== undefined ? pinOverride : adminPin;
+        try {
+          const res = await gasRun('getInitialData', currentPin);
+          if (res.rev) lastRevRef.current = res.rev;
+          setUser(res.user);
+          setSpreadsheetUrl(res.spreadsheetUrl || '');
+          if (res.webAppUrl) setWebAppUrl(res.webAppUrl);
+          applyIncomingBookings(res.bookings || [], detectAlerts, res.user);
+          setDrivers(res.drivers || []);
+          setPositionVehicles(res.positionVehicles || []);
+          setCentralVehicles(res.centralVehicles || []);
+          setMaintenanceLogs((res.maintenanceLogs || []).map(l => ({
+            ...l,
+            serviceDate: new Date(l.serviceDate),
+            timestamp: new Date(l.timestamp)
+          })));
+          if (res.settings) {
+            setSettings(res.settings);
+            if (currentPin && res.settings.adminPin && res.settings.adminPin !== currentPin) {
+              localStorage.setItem('swyl_admin_pin', res.settings.adminPin);
+              setAdminPin(res.settings.adminPin);
+            }
+          }
+        } catch (err) {
+          console.error(err);
+          showModal('error', 'โหลดข้อมูลไม่สำเร็จ', err.message || String(err));
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      useEffect(() => {
+        loadAllData(undefined, false);
+        if (window.__INITIAL_VIEW__ === 'driver-trip') {
+          setActiveTab('driver-trip');
+        } else if (window.__INITIAL_VIEW__ === 'rate-driver') {
+          setActiveTab('rate-driver');
+        } else if (window.__INITIAL_BOOKING_ID__) {
+          setActiveTab('status');
+        }
+
+        const runSilentSync = async (forceCheck) => {
+          if (!initialLoadedRef.current || isSyncingRef.current) return;
+          if (!forceCheck && document.visibilityState !== 'visible') return;
+          const now = Date.now();
+          if (now - lastPollAtRef.current < 3000) return;
+
+          isSyncingRef.current = true;
+          lastPollAtRef.current = now;
+          try {
+            const res = await gasRun('getRealtimeSyncState', lastRevRef.current, adminPinRef.current);
+            if (res && res.rev) {
+              lastRevRef.current = res.rev;
+            }
+            if (res && res.changed) {
+              if (Array.isArray(res.bookings)) {
+                applyIncomingBookings(res.bookings, true, userRef.current);
+              }
+              if (Array.isArray(res.drivers)) setDrivers(res.drivers);
+              if (Array.isArray(res.positionVehicles)) setPositionVehicles(res.positionVehicles);
+              if (Array.isArray(res.centralVehicles)) setCentralVehicles(res.centralVehicles);
+              if (Array.isArray(res.maintenanceLogs)) {
+                setMaintenanceLogs(res.maintenanceLogs.map(l => ({
+                  ...l,
+                  serviceDate: new Date(l.serviceDate),
+                  timestamp: new Date(l.timestamp)
+                })));
+              }
+              if (res.settings) {
+                setSettings(res.settings);
+              }
+            }
+          } catch (e) {
+            // Silent ignore on background sync transient errors
+          } finally {
+            isSyncingRef.current = false;
+          }
+        };
+
+        const intervalId = setInterval(() => runSilentSync(false), 10000);
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible') runSilentSync(true);
+        };
+        const onFocus = () => runSilentSync(true);
+
+        document.addEventListener('visibilitychange', onVisibility);
+        window.addEventListener('focus', onFocus);
+
+        return () => {
+          clearInterval(intervalId);
+          document.removeEventListener('visibilitychange', onVisibility);
+          window.removeEventListener('focus', onFocus);
+          alertTimersRef.current.forEach(t => clearTimeout(t));
+          alertTimersRef.current = [];
+        };
+      }, []);
+
+      const showModal = (type, title, message, extra = null) => {
+        setCopiedModalLink(false);
+        setNotification(Object.assign({ type, title, message }, extra || {}));
+      };
+
+      const handleAdminUnlock = async (e) => {
+        e.preventDefault();
+        setPinError('');
+        try {
+          const res = await gasRun('verifyAdminPin', pinInput);
+          if (res.success && res.isAdmin) {
+            localStorage.setItem('swyl_admin_pin', pinInput);
+            setAdminPin(pinInput);
+            setShowAdminModal(false);
+            setPinInput('');
+            await loadAllData(pinInput);
+            showModal('success', 'เข้าสู่ระบบผู้ดูแลสำเร็จ', 'ท่านสามารถใช้งานเมนูจัดการระบบได้แล้ว');
+          } else {
+            setPinError('รหัสผ่านผู้ดูแลไม่ถูกต้อง');
+          }
+        } catch (err) {
+          setPinError(err.message);
+        }
+      };
+
+      const handleAdminLogout = () => {
+        localStorage.removeItem('swyl_admin_pin');
+        setAdminPin('');
+        setActiveTab('booking');
+        loadAllData('');
+      };
+
+      const pendingCount = bookings.filter(b => !b.status || b.status === 'pending').length;
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          <header className="relative overflow-hidden bg-slate-900 pt-14 pb-24 px-4 no-print">
+            <div className="absolute top-4 right-4 z-30 flex items-center gap-2">
+              {user.isAdmin && spreadsheetUrl && (
+                <a
+                  href={spreadsheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-2 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 px-4 py-2 rounded-full border border-emerald-400/30 text-xs font-bold transition-all"
+                >
+                  <Icon name="FileSpreadsheet" className="w-4 h-4" />
+                  <span className="hidden sm:inline">เปิดฐานข้อมูล Google Sheet</span>
+                </a>
+              )}
+              {user.isAdmin ? (
+                <div className="flex items-center gap-2 bg-white/10 backdrop-blur-md p-1.5 pl-4 pr-3 rounded-full border border-white/10 text-white">
+                  <div className="text-left">
+                    <p className="text-[10px] font-black text-brand-secondary leading-none">ADMIN MODE</p>
+                    <p className="text-xs font-bold truncate max-w-[140px]">{user.email || 'ผู้ดูแลระบบ'}</p>
+                  </div>
+                  {!user.email && (
+                    <button onClick={handleAdminLogout} title="ออกจากโหมดผู้ดูแล" className="p-1.5 text-slate-300 hover:text-white">
+                      <Icon name="LogOut" className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  onClick={() => setShowAdminModal(true)}
+                  className="flex items-center gap-2 bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-full border border-white/10 text-xs font-bold transition-all"
+                >
+                  <Icon name="ShieldCheck" className="w-4 h-4" />
+                  <span>เข้าสู่ระบบ Admin</span>
+                </button>
+              )}
+            </div>
+
+            <div className="absolute -top-24 -left-24 w-96 h-96 bg-brand-primary/20 rounded-full blur-3xl pointer-events-none" />
+            <div className="absolute -bottom-24 -right-24 w-96 h-96 bg-brand-secondary/20 rounded-full blur-3xl pointer-events-none" />
+
+            <div className="relative max-w-7xl mx-auto text-center">
+              <img
+                src="https://img2.imgbiz.com/imgbiz/logo-design.png"
+                alt="Logo"
+                className="w-24 md:w-28 mx-auto mb-6 drop-shadow-xl"
+              />
+              <h1 className="text-4xl md:text-6xl font-black text-white tracking-tighter mb-3">
+                ระบบ <span className="text-brand-secondary">ขอใช้รถ</span>
+              </h1>
+              <p className="text-base md:text-xl font-medium text-slate-400">
+                โรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา (Google Sheets Edition)
+              </p>
+            </div>
+          </header>
+
+          <div className="relative z-40 -mt-10 px-4 no-print">
+            <nav className="max-w-4xl mx-auto bg-white/95 backdrop-blur-xl rounded-3xl shadow-2xl border border-slate-100 p-2 flex items-center justify-between gap-1 overflow-x-auto">
+              <NavButton active={activeTab === 'booking'} onClick={() => setActiveTab('booking')} icon="Send" label="ขอใช้รถ" />
+              <NavButton active={activeTab === 'status'} onClick={() => setActiveTab('status')} icon="Car" label="สถานะรถ" />
+              <NavButton active={activeTab === 'calendar'} onClick={() => setActiveTab('calendar')} icon="Calendar" label="ปฏิทิน" />
+              <NavButton active={activeTab === 'history'} onClick={() => setActiveTab('history')} icon="History" label="ประวัติ" />
+              <NavButton active={activeTab === 'drivers'} onClick={() => setActiveTab('drivers')} icon="Users" label="พนักงาน" />
+              <NavButton active={activeTab === 'stats'} onClick={() => setActiveTab('stats')} icon="BarChart3" label="สถิติ" />
+              {user.isAdmin && (
+                <NavButton
+                  active={activeTab === 'admin'}
+                  onClick={() => setActiveTab('admin')}
+                  icon="Settings"
+                  label="จัดการ"
+                  badge={pendingCount}
+                />
+              )}
+            </nav>
+          </div>
+
+          <main className="flex-grow max-w-7xl mx-auto w-full py-10 px-4 sm:px-6 lg:px-8">
+            {activeTab === 'booking' && (
+              <BookingForm
+                user={user}
+                initialData={editingBooking}
+                onSuccess={(res) => {
+                  setEditingBooking(null);
+                  const createdId = res && res.id ? String(res.id) : '';
+                  const effectiveWebAppUrl = (res && res.webAppUrl) || webAppUrl;
+                  if (createdId) {
+                    recentlySubmittedIdsRef.current.add(createdId);
+                    addMyBookingId(createdId);
+                  }
+                  if (res && res.webAppUrl) {
+                    setWebAppUrl(res.webAppUrl);
+                  }
+                  loadAllData(undefined, false);
+                  showModal(
+                    'success',
+                    'ส่งข้อมูลสำเร็จ',
+                    res && res.emailSent && res.emailRecipient
+                      ? `ระบบได้บันทึกลง Google Sheet แจ้งเตือนผู้ดูแล และส่งอีเมลยืนยันไปยัง ${res.emailRecipient} แล้ว ท่านสามารถติดตามผลการอนุมัติและชื่อพนักงานขับรถได้ทางอีเมลหรือจากลิงก์ด้านล่าง`
+                      : 'ระบบได้บันทึกลง Google Sheet และแจ้งเตือนผู้ดูแลแล้ว ท่านสามารถนำเลขที่คำขอหรือลิงก์ด้านล่างไปเช็กผลการอนุมัติและชื่อพนักงานขับรถได้ตลอดเวลา',
+                    {
+                      bookingId: createdId,
+                      statusUrl: createdId ? getBookingStatusUrl(effectiveWebAppUrl, createdId) : '',
+                      type3PdfUrl: res && res.type3PdfUrl ? res.type3PdfUrl : ''
+                    }
+                  );
+                  if (res && res.shouldGenerateType3Pdf && res.id) {
+                    gasRun('ensureBookingType3Pdf', res.id)
+                      .then((pdfRes) => {
+                        if (pdfRes && pdfRes.success) {
+                          loadAllData();
+                        }
+                      })
+                      .catch(() => {});
+                  }
+                }}
+                onCancel={() => setEditingBooking(null)}
+                onError={(msg, title) => showModal('error', title || 'แจ้งเตือน', msg)}
+              />
+            )}
+
+            {activeTab === 'status' && (
+              <VehicleStatus
+                bookings={bookings}
+                drivers={drivers}
+                webAppUrl={webAppUrl}
+                isLoading={isLoading}
+                user={user}
+                initialBookingId={selectedBookingId}
+                onCloseModal={() => setSelectedBookingId(null)}
+                onRefresh={() => loadAllData()}
+                onEdit={(b) => { setEditingBooking(b); setActiveTab('booking'); }}
+              />
+            )}
+
+            {activeTab === 'calendar' && (
+              <VehicleCalendar
+                bookings={bookings}
+                drivers={drivers}
+                webAppUrl={webAppUrl}
+                isLoading={isLoading}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+
+            {activeTab === 'history' && (
+              <BookingHistory
+                bookings={bookings}
+                drivers={drivers}
+                webAppUrl={webAppUrl}
+                isLoading={isLoading}
+                user={user}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+
+            {activeTab === 'drivers' && (
+              <Drivers
+                user={user}
+                adminPin={adminPin}
+                drivers={drivers}
+                bookings={bookings}
+                webAppUrl={webAppUrl}
+                isLoading={isLoading}
+                onOpenRatePage={(driverId) => {
+                  setSelectedDriverId(driverId);
+                  setActiveTab('rate-driver');
+                }}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+
+            {activeTab === 'stats' && (
+              <Statistics
+                bookings={bookings}
+                drivers={drivers}
+                isLoading={isLoading}
+                spreadsheetUrl={spreadsheetUrl}
+              />
+            )}
+
+            {activeTab === 'admin' && user.isAdmin && (
+              <AdminDashboard
+                bookings={bookings}
+                drivers={drivers}
+                positionVehicles={positionVehicles}
+                centralVehicles={centralVehicles}
+                maintenanceLogs={maintenanceLogs}
+                settings={settings}
+                adminPin={adminPin}
+                isLoading={isLoading}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+
+            {activeTab === 'driver-trip' && DriverTripPage && (
+              <DriverTripPage
+                bookings={bookings}
+                drivers={drivers}
+                isLoading={isLoading}
+                initialBookingId={selectedBookingId}
+                onSelectBookingId={(nextId) => setSelectedBookingId(nextId)}
+                onBackHome={() => {
+                  setSelectedBookingId(null);
+                  setActiveTab('status');
+                }}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+
+            {activeTab === 'rate-driver' && DriverRatePage && (
+              <DriverRatePage
+                drivers={drivers}
+                user={user}
+                webAppUrl={webAppUrl}
+                isLoading={isLoading}
+                initialDriverId={selectedDriverId}
+                onSelectDriverId={(nextId) => setSelectedDriverId(nextId)}
+                onBackDrivers={() => {
+                  setSelectedDriverId(null);
+                  setActiveTab('drivers');
+                }}
+                onRefresh={() => loadAllData()}
+              />
+            )}
+          </main>
+
+          <footer className="bg-white py-10 border-t border-slate-100 no-print">
+            <div className="max-w-7xl mx-auto px-4 flex flex-col md:flex-row justify-between items-center gap-4">
+              <div className="flex items-center gap-3">
+                <img src="https://img2.imgbiz.com/imgbiz/logo-design.png" alt="Logo" className="w-10 opacity-60 grayscale" />
+                <div>
+                  <p className="text-slate-900 font-bold text-sm">ระบบขอใช้รถ (Google Apps Script + Google Sheets)</p>
+                  <p className="text-slate-400 text-xs">โรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา</p>
+                </div>
+              </div>
+              <p className="text-slate-500 text-xs font-semibold">พัฒนาระบบโดย :: นายนพนรินทร์ แก้วทา</p>
+            </div>
+          </footer>
+
+          {/* Real-time Floating Alerts (Admin New Requests + Requester Status Updates) */}
+          {(adminAlerts.length > 0 || liveStatusAlerts.length > 0) && (
+            <div className="fixed bottom-6 right-6 z-[110] flex flex-col gap-3 max-w-[calc(100vw-3rem)] pointer-events-none no-print">
+              {liveStatusAlerts.map((item) => (
+                <div key={item.key} className="pointer-events-auto w-80 bg-white text-slate-900 p-5 rounded-[1.75rem] shadow-2xl border border-slate-200 relative overflow-hidden">
+                  <div className="absolute top-0 left-0 w-1.5 h-full bg-emerald-500" />
+                  <button
+                    onClick={() => setLiveStatusAlerts(prev => prev.filter(a => a.key !== item.key))}
+                    className="absolute top-3.5 right-3.5 text-slate-400 hover:text-slate-800"
+                  >
+                    <Icon name="X" className="w-4 h-4" />
+                  </button>
+                  <div className="flex items-start gap-3 pr-5">
+                    <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl shrink-0">
+                      <Icon name="CheckCircle2" className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <span className={cn("inline-block text-[10px] font-black px-2 py-0.5 rounded-full border mb-1", item.badgeClass)}>
+                        {item.badgeLabel}
+                      </span>
+                      <p className="text-sm font-black text-slate-900 leading-snug">{item.title}</p>
+                      <p className="text-xs font-medium text-slate-500 truncate mt-0.5">{item.subtitle}</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      setSelectedBookingId(item.booking.id);
+                      setActiveTab('status');
+                      setLiveStatusAlerts(prev => prev.filter(a => a.key !== item.key));
+                    }}
+                    className="w-full mt-3.5 py-2.5 bg-slate-900 text-white hover:bg-brand-primary rounded-xl text-xs font-bold transition-colors"
+                  >
+                    ดูรายละเอียดทันที
+                  </button>
+                </div>
+              ))}
+              {adminAlerts.map((alert) => (
+                <div key={alert.id} className="pointer-events-auto w-80 bg-slate-900 text-white p-6 rounded-[2rem] shadow-2xl border border-white/10 relative overflow-hidden">
+                  <div className="absolute top-0 left-0 w-1 h-full bg-brand-secondary" />
+                  <button
+                    onClick={() => setAdminAlerts(prev => prev.filter(a => a.id !== alert.id))}
+                    className="absolute top-4 right-4 text-slate-400 hover:text-white"
+                  >
+                    <Icon name="X" className="w-4 h-4" />
+                  </button>
+                  <div className="flex items-center gap-3 mb-4">
+                    <div className="p-2 bg-brand-secondary/20 rounded-xl text-brand-secondary">
+                      <Icon name="Bell" className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 leading-none mb-1">แจ้งเตือนใหม่</p>
+                      <p className="text-sm font-black tracking-tight">มีการจองรถใหม่!</p>
+                    </div>
+                  </div>
+                  <div className="space-y-2 text-xs font-bold">
+                    <p className="flex items-center gap-2.5"><Icon name="User" className="w-3.5 h-3.5 text-slate-400" /><span>{alert.requester}</span></p>
+                    <p className="flex items-center gap-2.5"><Icon name="Car" className="w-3.5 h-3.5 text-slate-400" /><span>{alert.vehicles}</span></p>
+                    <p className="flex items-center gap-2.5"><Icon name="MapPin" className="w-3.5 h-3.5 text-slate-400" /><span className="truncate">{alert.destination}</span></p>
+                    <p className="flex items-center gap-2.5"><Icon name="Clock" className="w-3.5 h-3.5 text-slate-400" /><span>{formatTimeHM(alert.start)} - {formatTimeHM(alert.end)} น.</span></p>
+                  </div>
+                  <div className="mt-4 flex flex-col gap-2">
+                    <button
+                      onClick={() => {
+                        setSelectedBookingId(alert.id);
+                        setActiveTab('status');
+                        setAdminAlerts(prev => prev.filter(a => a.id !== alert.id));
+                      }}
+                      className="w-full py-2.5 bg-brand-secondary text-slate-900 hover:bg-white rounded-xl text-xs font-black transition-colors"
+                    >
+                      ดูรายละเอียดทันที
+                    </button>
+                    {showNotifPrompt && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await requestBrowserNotificationPermission();
+                          setShowNotifPrompt(canRequestBrowserNotification());
+                        }}
+                        className="w-full py-2 bg-white/10 hover:bg-white/20 text-slate-200 rounded-xl text-[11px] font-bold transition-colors"
+                      >
+                        เปิดแจ้งเตือนบนเดสก์ท็อป
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {notification && (
+            <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setNotification(null)} />
+              <div className="relative bg-white rounded-[2.5rem] shadow-2xl p-8 max-w-md w-full text-center overflow-hidden">
+                <div className={cn("absolute top-0 left-0 w-full h-2", notification.type === 'success' ? "bg-emerald-500" : "bg-red-500")} />
+                <div className={cn("w-16 h-16 rounded-full mx-auto mb-5 flex items-center justify-center", notification.type === 'success' ? "bg-emerald-50 text-emerald-500" : "bg-red-50 text-red-500")}>
+                  <Icon name={notification.type === 'success' ? 'CheckCircle2' : 'AlertCircle'} className="w-10 h-10" />
+                </div>
+                <h3 className="text-xl font-black text-slate-900 mb-2">{notification.title}</h3>
+                {notification.bookingId && (
+                  <div className="mb-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-brand-primary/10 text-brand-primary border border-brand-primary/20 text-xs font-black">
+                    <span>เลขที่คำขอ: {notification.bookingId}</span>
+                  </div>
+                )}
+                <div className="text-slate-500 text-sm font-medium mb-5 leading-relaxed" dangerouslySetInnerHTML={{ __html: notification.message }} />
+
+                {notification.bookingId && (
+                  <div className="mb-5 space-y-2">
+                    {notification.statusUrl && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyTextSafe(notification.statusUrl);
+                          if (ok) {
+                            setCopiedModalLink(true);
+                            setTimeout(() => setCopiedModalLink(false), 2500);
+                          }
+                        }}
+                        className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Icon name={copiedModalLink ? 'Check' : 'Link'} className="w-4 h-4 text-brand-primary" />
+                        {copiedModalLink ? 'คัดลอกลิงก์เช็กสถานะแล้ว' : 'คัดลอกลิงก์เช็กสถานะ'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetId = notification.bookingId;
+                        setNotification(null);
+                        setSelectedBookingId(targetId);
+                        setActiveTab('status');
+                      }}
+                      className="w-full py-2.5 px-4 bg-brand-primary/10 hover:bg-brand-primary hover:text-white text-brand-primary rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Icon name="Search" className="w-4 h-4" />
+                      เช็กสถานะคำขอนี้
+                    </button>
+                    {notification.type3PdfUrl && (
+                      <a
+                        href={notification.type3PdfUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full py-2.5 px-4 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Icon name="FileText" className="w-4 h-4" />
+                        เปิดดูเอกสารแบบที่ ๓ (PDF)
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  onClick={() => setNotification(null)}
+                  className="w-full bg-slate-900 text-white font-bold py-3.5 rounded-2xl hover:bg-slate-800"
+                >
+                  ตกลง
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showAdminModal && (
+            <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setShowAdminModal(false)} />
+              <div className="relative bg-white rounded-[2.5rem] shadow-2xl p-8 max-w-sm w-full">
+                <button onClick={() => setShowAdminModal(false)} className="absolute top-6 right-6 text-slate-400 hover:text-slate-900">
+                  <Icon name="X" className="w-5 h-5" />
+                </button>
+                <h3 className="text-2xl font-black text-slate-900 mb-1">เข้าสู่ระบบผู้ดูแล</h3>
+                <p className="text-xs text-slate-400 font-medium mb-6">กรอกรหัส PIN ผู้ดูแลระบบ (ตั้งค่าได้ในชีต Settings)</p>
+                <form onSubmit={handleAdminUnlock} className="space-y-4">
+                  <input
+                    type="password"
+                    required
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="รหัสผ่าน Admin PIN"
+                    className="w-full px-5 py-3.5 rounded-2xl bg-slate-50 border border-slate-200 outline-none font-bold"
+                  />
+                  {pinError && <p className="text-xs font-bold text-red-500">{pinError}</p>}
+                  <button type="submit" className="w-full py-3.5 bg-slate-900 text-white rounded-2xl font-bold hover:bg-brand-primary transition-colors">
+                    ยืนยันสิทธิ์ Admin
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>

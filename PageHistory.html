@@ -1,0 +1,477 @@
+<!-- หน้า 4: ประวัติการจอง (PageHistory.html) -->
+<script type="text/babel">
+  (function() {
+    const { useState, useMemo, useEffect } = React;
+    const {
+      gasRun, formatThaiDate, formatTimeHM, getUsageStatus,
+      exportBookingsTablePdf, downloadElementAsPdf, Type3PdfModal, Icon,
+      SATISFACTION_LEVELS, SATISFACTION_TAGS, getClientId, getMyBookingIds,
+      getDriverPhone, getBookingStatusMeta, getBookingStatusUrl, copyTextSafe, cn
+    } = window.SWYL;
+
+    function BookingHistory({ bookings, drivers = [], webAppUrl = '', isLoading, user, onRefresh }) {
+      const [searchTerm, setSearchTerm] = useState('');
+      const [showOnlyMine, setShowOnlyMine] = useState(Boolean(user.email && !user.isAdmin));
+      const [selected, setSelected] = useState(null);
+      const [copiedSelectedLink, setCopiedSelectedLink] = useState(false);
+      const [pdfBooking, setPdfBooking] = useState(null);
+      const [webPrintBooking, setWebPrintBooking] = useState(null);
+      const [rating, setRating] = useState(0);
+      const [hoverRating, setHoverRating] = useState(0);
+      const [review, setReview] = useState('');
+      const [ratingTags, setRatingTags] = useState([]);
+      const [isSubmittingRating, setIsSubmittingRating] = useState(false);
+      const [ratingMsg, setRatingMsg] = useState(null);
+
+      useEffect(() => {
+        if (!selected || !selected.id) return;
+        const fresh = bookings.find(b => b.id === selected.id);
+        if (fresh && fresh !== selected) {
+          setSelected(fresh);
+        }
+      }, [bookings, selected]);
+
+      useEffect(() => {
+        if (selected) {
+          setRating(selected.rating || 0);
+          setHoverRating(0);
+          setReview(selected.review || '');
+          setRatingTags(selected.ratingTags || []);
+          setRatingMsg(null);
+          setCopiedSelectedLink(false);
+        }
+      }, [selected]);
+
+      const myIds = useMemo(() => getMyBookingIds(), [bookings]);
+      const clientId = getClientId();
+      const canToggleMine = Boolean(user.email || myIds.length > 0);
+
+      const filtered = useMemo(() => {
+        return bookings.filter(b => {
+          const q = searchTerm.trim().toLowerCase();
+          const match = !q ||
+            String(b.id || '').toLowerCase().includes(q) ||
+            String(b.requester || '').toLowerCase().includes(q) ||
+            String(b.contact || '').toLowerCase().includes(q) ||
+            String(b.purpose || '').toLowerCase().includes(q) ||
+            String(b.destination || '').toLowerCase().includes(q) ||
+            String(b.vehicles || '').toLowerCase().includes(q) ||
+            (b.driverName && b.driverName.toLowerCase().includes(q));
+          if (!match) return false;
+          if (showOnlyMine) {
+            return (user.email && (b.userEmail === user.email || b.userId === user.uid)) ||
+              myIds.includes(b.id) ||
+              (b.userId && b.userId === clientId);
+          }
+          return true;
+        });
+      }, [bookings, searchTerm, showOnlyMine, user, myIds, clientId]);
+
+      const handleCancel = async (id) => {
+        if (!confirm('ยืนยันการยกเลิกการจองนี้?')) return;
+        const res = await gasRun('cancelBooking', id);
+        if (res.success) onRefresh();
+        else alert(res.message);
+      };
+
+      const toggleTag = (t) => {
+        if (selected && selected.rating) return;
+        setRatingTags(prev => prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
+      };
+
+      const handleRateDriver = async () => {
+        if (!selected || !selected.driverId || rating === 0) return;
+        setIsSubmittingRating(true);
+        setRatingMsg(null);
+        try {
+          const res = await gasRun(
+            'rateDriver',
+            selected.driverId,
+            rating,
+            selected.id,
+            review,
+            ratingTags,
+            selected.requester,
+            getClientId()
+          );
+          if (res.success) {
+            setSelected(prev => prev ? ({
+              ...prev,
+              rating,
+              review,
+              ratingTags,
+              reviewAt: new Date()
+            }) : null);
+            setRatingMsg({ type: 'success', text: 'ขอบคุณสำหรับคะแนนประเมินความพึงพอใจ!' });
+            onRefresh();
+          } else {
+            setRatingMsg({ type: 'error', text: res.message || 'บันทึกไม่สำเร็จ' });
+          }
+        } catch (err) {
+          setRatingMsg({ type: 'error', text: err.message || 'เกิดข้อผิดพลาด' });
+        } finally {
+          setIsSubmittingRating(false);
+        }
+      };
+
+      if (isLoading) return <div className="py-20 text-center text-slate-400 font-bold">กำลังโหลดประวัติ...</div>;
+
+      const now = new Date();
+      const previewStar = hoverRating || rating;
+      const levelMeta = previewStar ? SATISFACTION_LEVELS[previewStar] : null;
+
+      return (
+        <div className="max-w-6xl mx-auto space-y-6">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <div>
+              <h3 className="text-3xl font-black text-slate-900">ประวัติการจอง</h3>
+              <p className="text-slate-400 text-sm">รายการจองทั้งหมดจาก Google Sheet</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+              {canToggleMine && (
+                <div className="flex bg-slate-100 p-1 rounded-xl">
+                  <button onClick={() => setShowOnlyMine(true)} className={cn("px-3 py-1.5 rounded-lg text-xs font-bold", showOnlyMine ? "bg-white text-slate-900 shadow-sm" : "text-slate-500")}>ของฉัน</button>
+                  <button onClick={() => setShowOnlyMine(false)} className={cn("px-3 py-1.5 rounded-lg text-xs font-bold", !showOnlyMine ? "bg-white text-slate-900 shadow-sm" : "text-slate-500")}>ทั้งหมด</button>
+                </div>
+              )}
+              <input
+                type="text"
+                placeholder="ค้นหาเลขที่คำขอ / ชื่อ / เบอร์โทร..."
+                value={searchTerm}
+                onChange={e => setSearchTerm(e.target.value)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-bold outline-none w-full sm:w-64"
+              />
+              <button
+                onClick={() => exportBookingsTablePdf(filtered, 'Booking History')}
+                className="px-4 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+              >
+                Export PDF
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-[2rem] shadow-lg border border-slate-100 overflow-x-auto">
+            <table className="w-full text-left min-w-[780px]">
+              <thead className="bg-slate-50 border-b border-slate-100 text-[11px] font-black text-slate-400 uppercase">
+                <tr>
+                  <th className="px-6 py-4">สถานะ / เลขที่</th>
+                  <th className="px-6 py-4">ผู้ขอ / รถ / พขร.</th>
+                  <th className="px-6 py-4">ปลายทาง / วัตถุประสงค์</th>
+                  <th className="px-6 py-4">วันเดินทาง</th>
+                  <th className="px-6 py-4 text-right">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-50 text-sm">
+                {filtered.map(b => {
+                  const usageStatus = getUsageStatus(b.start, b.end, now);
+                  const driverPhone = getDriverPhone(drivers, b);
+                  const statusMeta = getBookingStatusMeta(b.status);
+                  return (
+                    <tr key={b.id} className="hover:bg-slate-50/50">
+                      <td className="px-6 py-4">
+                        <div className="flex flex-col gap-1 items-start">
+                          {b.id && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-black">
+                              #{b.id}
+                            </span>
+                          )}
+                          <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-black border", statusMeta.badgeClass)}>
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-6 py-4">
+                        <p className="font-black text-slate-900">{b.requester}</p>
+                        <p className="text-xs text-brand-primary font-bold">{b.vehicles}</p>
+                        {b.driverName ? (
+                          <p className="text-[11px] font-bold text-emerald-700 mt-1">
+                            พขร.: {b.driverName}
+                            {driverPhone && (
+                              <>
+                                {' '}
+                                <a href={`tel:${driverPhone}`} className="underline hover:text-emerald-900">
+                                  ({driverPhone})
+                                </a>
+                              </>
+                            )}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] font-bold text-slate-400 mt-1">ยังไม่ระบุ พขร.</p>
+                        )}
+                      </td>
+                      <td className="px-6 py-4">
+                        <p className="font-bold text-slate-900">{b.destination}</p>
+                        <p className="text-xs text-slate-400">{b.purpose}</p>
+                      </td>
+                      <td className="px-6 py-4 text-xs font-bold text-slate-600">
+                        <p>เริ่ม: {formatThaiDate(b.start)} {formatTimeHM(b.start)}</p>
+                        <p>กลับ: {formatThaiDate(b.end)} {formatTimeHM(b.end)}</p>
+                      </td>
+                      <td className="px-6 py-4 text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPdfBooking(b)}
+                            className={cn(
+                              "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors",
+                              b.type3PdfUrl
+                                ? "bg-brand-primary/10 text-brand-primary border border-brand-primary/20 hover:bg-brand-primary hover:text-white"
+                                : "bg-slate-100 text-slate-700 hover:bg-slate-900 hover:text-white"
+                            )}
+                            title="ดูหรือดาวน์โหลดเอกสารแบบที่ ๓ (PDF)"
+                          >
+                            <Icon name="FileText" className="w-3.5 h-3.5" />
+                            แบบ ๓ (PDF)
+                          </button>
+                          {b.status === 'approved' && usageStatus === 'completed' && b.driverId && (
+                            b.rating ? (
+                              <button onClick={() => setSelected(b)} className="px-2.5 py-1.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-lg text-xs font-black">
+                                ★ {b.rating}/5
+                              </button>
+                            ) : (
+                              <button onClick={() => setSelected(b)} className="px-3 py-1.5 bg-amber-400 text-slate-900 rounded-lg text-xs font-black hover:bg-amber-500">
+                                ★ ให้ดาว พขร.
+                              </button>
+                            )
+                          )}
+                          <button onClick={() => setSelected(b)} className="px-3 py-1.5 bg-slate-100 rounded-lg text-xs font-bold hover:bg-slate-900 hover:text-white">ดู</button>
+                          {b.status !== 'cancelled' && b.start > now && (user.isAdmin || (user.email && b.userEmail === user.email)) && (
+                            <button onClick={() => handleCancel(b.id)} className="px-3 py-1.5 bg-red-50 text-red-600 rounded-lg text-xs font-bold hover:bg-red-600 hover:text-white">ยกเลิก</button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filtered.length === 0 && (
+                  <tr><td colSpan="5" className="py-12 text-center text-slate-400 font-bold">ไม่พบประวัติการจอง</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {selected && (() => {
+            const selectedStatusMeta = getBookingStatusMeta(selected.status);
+            const selectedDriverPhone = getDriverPhone(drivers, selected);
+            return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setSelected(null)} />
+              <div className="relative bg-white rounded-[2.5rem] p-8 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  {selected.id && (
+                    <span className="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-black border border-slate-200">
+                      เลขที่คำขอ #{selected.id}
+                    </span>
+                  )}
+                  <span className={cn("px-3 py-1 rounded-full text-xs font-black border", selectedStatusMeta.badgeClass)}>
+                    {selectedStatusMeta.label}
+                  </span>
+                </div>
+                <h3 className="text-xl font-black text-slate-900">ข้อมูลการจอง</h3>
+                <div className="space-y-2 text-sm">
+                  <p><strong>ผู้ขอ:</strong> {selected.requester} ({selected.contact})</p>
+                  <p><strong>รถ:</strong> {selected.vehicles}</p>
+                  <p><strong>เส้นทาง:</strong> {selected.origin} → {selected.destination}</p>
+                  <p><strong>วัตถุประสงค์:</strong> {selected.purpose}</p>
+                  <p><strong>เดินทาง:</strong> {formatThaiDate(selected.start)} {formatTimeHM(selected.start)} - {formatThaiDate(selected.end)} {formatTimeHM(selected.end)}</p>
+                  {selected.driverName ? (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-emerald-800 font-bold">พขร.: {selected.driverName}</span>
+                      {selectedDriverPhone && (
+                        <a href={`tel:${selectedDriverPhone}`} className="inline-flex items-center gap-1 px-2.5 py-1 bg-white text-emerald-700 border border-emerald-200 rounded-lg text-xs font-bold">
+                          <Icon name="Phone" className="w-3.5 h-3.5" />
+                          {selectedDriverPhone}
+                        </a>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-amber-700 text-xs font-bold">ยังไม่มอบหมายพนักงานขับรถ</p>
+                  )}
+                </div>
+
+                {selected.driverId && selected.status === 'approved' && getUsageStatus(selected.start, selected.end, now) === 'completed' && (
+                  <div className="p-5 bg-amber-50/70 rounded-2xl border border-amber-100 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-black text-slate-900 text-sm">ประเมินความพึงพอใจ พขร.</p>
+                      {levelMeta && (
+                        <span className={cn("px-2.5 py-0.5 rounded-full text-[11px] font-black border", levelMeta.badge)}>
+                          {levelMeta.label}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex gap-2 justify-center" onMouseLeave={() => setHoverRating(0)}>
+                      {[1,2,3,4,5].map(s => (
+                        <button
+                          key={s}
+                          type="button"
+                          disabled={!!selected.rating}
+                          onMouseEnter={() => !selected.rating && setHoverRating(s)}
+                          onClick={() => !selected.rating && setRating(s)}
+                          className="text-3xl px-1 transition-transform hover:scale-110 disabled:hover:scale-100"
+                        >
+                          <span className={previewStar >= s ? 'text-amber-400' : 'text-slate-300'}>★</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap justify-center gap-1.5">
+                      {SATISFACTION_TAGS.map(t => {
+                        const active = ratingTags.includes(t);
+                        if (selected.rating && !active) return null;
+                        return (
+                          <button
+                            key={t}
+                            type="button"
+                            disabled={!!selected.rating || isSubmittingRating}
+                            onClick={() => toggleTag(t)}
+                            className={cn(
+                              "px-2.5 py-1 rounded-xl text-[11px] font-bold border",
+                              active ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600 border-slate-200"
+                            )}
+                          >
+                            {active ? '✓ ' : '+ '}{t}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <textarea
+                      value={review}
+                      disabled={!!selected.rating || isSubmittingRating}
+                      onChange={e => setReview(e.target.value)}
+                      placeholder="ข้อเสนอแนะเพิ่มเติม (ไม่บังคับ)..."
+                      rows="2"
+                      className="w-full p-3 rounded-xl border border-slate-200 bg-white text-xs font-bold outline-none"
+                    />
+
+                    {ratingMsg && (
+                      <div className={cn(
+                        "p-2.5 rounded-xl text-xs font-bold",
+                        ratingMsg.type === 'success' ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-red-50 text-red-600 border border-red-200"
+                      )}>
+                        {ratingMsg.text}
+                      </div>
+                    )}
+
+                    {!selected.rating ? (
+                      <button
+                        type="button"
+                        onClick={handleRateDriver}
+                        disabled={rating === 0 || isSubmittingRating}
+                        className="w-full py-3 bg-slate-900 text-white rounded-xl font-black text-xs hover:bg-brand-primary disabled:opacity-40"
+                      >
+                        {isSubmittingRating ? 'กำลังส่ง...' : 'ส่งผลการประเมิน'}
+                      </button>
+                    ) : (
+                      <p className="text-center text-[11px] font-bold text-slate-400">
+                        ให้คะแนนเรียบร้อยแล้ว {selected.reviewAt ? `เมื่อ ${formatThaiDate(selected.reviewAt)}` : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setPdfBooking(selected)}
+                    className="flex-1 py-3 px-4 bg-brand-primary text-white rounded-xl font-bold text-xs sm:text-sm hover:bg-slate-900 inline-flex items-center justify-center gap-2"
+                  >
+                    <Icon name="FileText" className="w-4 h-4" />
+                    เอกสารแบบที่ ๓ (PDF)
+                  </button>
+                  {selected.id && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextSafe(getBookingStatusUrl(webAppUrl, selected.id));
+                        if (ok) {
+                          setCopiedSelectedLink(true);
+                          setTimeout(() => setCopiedSelectedLink(false), 2000);
+                        }
+                      }}
+                      className="px-4 py-3 bg-slate-100 text-slate-700 rounded-xl font-bold text-xs sm:text-sm hover:bg-slate-200 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Icon name={copiedSelectedLink ? 'Check' : 'Link'} className="w-4 h-4" />
+                      {copiedSelectedLink ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}
+                    </button>
+                  )}
+                  {selected.type3PdfUrl && (
+                    <a
+                      href={selected.type3PdfUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-3 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl font-bold text-xs sm:text-sm hover:bg-emerald-100 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Icon name="ExternalLink" className="w-4 h-4" />
+                      Drive
+                    </a>
+                  )}
+                  <button onClick={() => setSelected(null)} className="px-5 py-3 bg-slate-100 text-slate-700 rounded-xl font-bold text-xs sm:text-sm hover:bg-slate-200">ปิด</button>
+                </div>
+              </div>
+            </div>
+            );
+          })()}
+
+          <Type3PdfModal
+            booking={pdfBooking}
+            onClose={() => setPdfBooking(null)}
+            onPdfUpdated={onRefresh}
+            onFallbackWebPrint={(b) => {
+              setPdfBooking(null);
+              setWebPrintBooking(b);
+            }}
+          />
+
+          {webPrintBooking && (
+            <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-sm">
+              <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+                <div className="px-6 py-4 border-b flex justify-between items-center">
+                  <h4 className="font-black text-slate-900">เอกสารแบบที่ ๓ (ใบขออนุญาตใช้รถส่วนกลาง)</h4>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => downloadElementAsPdf('gas-history-type3-print', `แบบ3_${webPrintBooking.id || ''}_${webPrintBooking.requester || ''}.pdf`, false)}
+                      className="px-4 py-2 bg-brand-primary text-white rounded-xl text-xs font-bold"
+                    >
+                      บันทึกเป็น PDF
+                    </button>
+                    <button onClick={() => setWebPrintBooking(null)} className="px-4 py-2 bg-slate-100 rounded-xl text-xs font-bold">ปิด</button>
+                  </div>
+                </div>
+                <div className="p-6 overflow-auto bg-slate-200 flex justify-center">
+                  <div id="gas-history-type3-print" className="bg-white p-[15mm] font-sarabun text-black shadow" style={{ width: '210mm', minHeight: '297mm' }}>
+                    <div className="space-y-4 text-[14pt] leading-relaxed">
+                      <div className="text-right font-bold">แบบ ๓</div>
+                      <h1 className="text-center text-[18pt] font-bold">ใบขออนุญาตใช้รถส่วนกลาง</h1>
+                      <p>เรียน ผู้อำนวยการโรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา</p>
+                      <p>ข้าพเจ้า <strong>{webPrintBooking.requester}</strong> ตำแหน่ง <strong>{webPrintBooking.requesterPos || '-'}</strong></p>
+                      <p>โทรศัพท์ <strong>{webPrintBooking.contact}</strong> เลขที่คำขอ <strong>{webPrintBooking.id || '-'}</strong></p>
+                      <p>ขออนุญาตใช้รถส่วนกลางไป <strong>{webPrintBooking.destination}</strong> เพื่อ <strong>{webPrintBooking.purpose}</strong> จำนวนผู้ร่วมเดินทาง <strong>{webPrintBooking.passengers || '-'}</strong> คน</p>
+                      <p>ตั้งแต่วันที่ <strong>{formatThaiDate(webPrintBooking.start)}</strong> เวลา <strong>{formatTimeHM(webPrintBooking.start)}</strong> น.</p>
+                      <p>ถึงวันที่ <strong>{formatThaiDate(webPrintBooking.end)}</strong> เวลา <strong>{formatTimeHM(webPrintBooking.end)}</strong> น.</p>
+                      <div className="pt-8 text-right">
+                        <p>ลงชื่อ .................................................... ผู้ขออนุญาต</p>
+                        <p>({webPrintBooking.requester})</p>
+                      </div>
+                      <hr className="border-black my-6" />
+                      <p className="font-bold underline">ความเห็นหัวหน้างานยานพาหนะ</p>
+                      <p>เห็นควรอนุญาตให้ใช้รถ: <strong>{webPrintBooking.vehicles}</strong></p>
+                      <p>มอบหมายพนักงานขับรถ: <strong>{webPrintBooking.driverName || '....................................................'}</strong></p>
+                      <div className="pt-8 text-right">
+                        <p>ลงชื่อ .................................................... หัวหน้างานยานพาหนะ</p>
+                        <p>(นายนพนรินทร์ แก้วทา)</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    window.SWYL.BookingHistory = BookingHistory;
+  })();
+</script>

@@ -1,0 +1,215 @@
+<!-- หน้า 1: แบบฟอร์มขอใช้รถ (PageBooking.html) -->
+<script type="text/babel">
+  (function() {
+    const { useState, useEffect } = React;
+    const { gasRun, VEHICLES, toDateInput, toTimeInput, cn, Icon } = window.SWYL;
+
+    function BookingForm({ user, initialData, onSuccess, onCancel, onError }) {
+      const [isSubmitting, setIsSubmitting] = useState(false);
+      const [selectedVehicles, setSelectedVehicles] = useState([]);
+      const [formData, setFormData] = useState({
+        requester: '', requesterPos: '', purpose: '', origin: '', destination: '',
+        startDate: '', startTime: '', endDate: '', endTime: '',
+        contact: '', userEmail: '', passengers: '', driverId: '', driverName: ''
+      });
+
+      useEffect(() => {
+        let savedEmail = '';
+        try {
+          savedEmail = localStorage.getItem('swyl_last_user_email') || '';
+        } catch (e) {}
+
+        if (initialData) {
+          setFormData({
+            requester: initialData.requester || '',
+            requesterPos: initialData.requesterPos || '',
+            purpose: initialData.purpose || '',
+            origin: initialData.origin || '',
+            destination: initialData.destination || '',
+            startDate: toDateInput(initialData.start),
+            startTime: toTimeInput(initialData.start),
+            endDate: toDateInput(initialData.end),
+            endTime: toTimeInput(initialData.end),
+            contact: initialData.contact || '',
+            userEmail: initialData.userEmail || (user && user.email ? user.email : savedEmail),
+            passengers: initialData.passengers ? String(initialData.passengers) : '',
+            driverId: initialData.driverId || '',
+            driverName: initialData.driverName || ''
+          });
+          setSelectedVehicles((initialData.vehicles || '').split(',').map(v => v.trim()).filter(Boolean));
+        } else {
+          const defaultEmail = (user && user.email) ? user.email : savedEmail;
+          if (defaultEmail) {
+            setFormData(prev => prev.userEmail ? prev : { ...prev, userEmail: defaultEmail });
+          }
+        }
+      }, [initialData, user && user.email]);
+
+      const toggleVehicle = (name) => {
+        setSelectedVehicles(prev => prev.includes(name) ? prev.filter(v => v !== name) : [...prev, name]);
+      };
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (selectedVehicles.length === 0) return onError('กรุณาเลือกรถอย่างน้อย 1 คัน');
+
+        const start = new Date(`${formData.startDate}T${formData.startTime}`);
+        const end = new Date(`${formData.endDate}T${formData.endTime}`);
+        if (isNaN(start.getTime()) || isNaN(end.getTime()) || start >= end) {
+          return onError('วันและเวลากลับต้องอยู่หลังวันเวลาไป');
+        }
+
+        setIsSubmitting(true);
+        try {
+          const payload = {
+            ...formData,
+            start: start.toISOString(),
+            end: end.toISOString(),
+            vehicles: selectedVehicles.join(', '),
+            passengers: formData.passengers ? parseInt(formData.passengers, 10) : '',
+            userId: user.uid
+          };
+
+          const result = initialData && initialData.id
+            ? await gasRun('updateBooking', initialData.id, payload)
+            : await gasRun('submitBooking', payload);
+
+          if (result.success) {
+            const cleanSavedEmail = String(formData.userEmail || '').trim();
+            if (cleanSavedEmail) {
+              try { localStorage.setItem('swyl_last_user_email', cleanSavedEmail); } catch (e) {}
+            }
+            setFormData({
+              requester: '', requesterPos: '', purpose: '', origin: '', destination: '',
+              startDate: '', startTime: '', endDate: '', endTime: '',
+              contact: '', userEmail: (user && user.email) ? user.email : cleanSavedEmail, passengers: '', driverId: '', driverName: ''
+            });
+            setSelectedVehicles([]);
+            onSuccess(result);
+          } else if (result.error === 'vehicle_unavailable') {
+            const listHtml = (result.unavailable || []).map(v => `<div class="py-1 font-bold text-red-600">• ${v}</div>`).join('');
+            onError(`<p class="mb-2">รถที่ท่านเลือกไม่ว่างในช่วงเวลาดังกล่าว:</p><div class="bg-red-50 p-3 rounded-xl text-left">${listHtml}</div>`, 'รถไม่ว่าง');
+          } else {
+            onError(result.message || 'ไม่สามารถบันทึกข้อมูลได้');
+          }
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err || '');
+          if (/DEADLINE_EXCEEDED|reading from storage|พื้นที่เก็บข้อมูล/i.test(msg)) {
+            onError('การเชื่อมต่อ Google Apps Script ใช้เวลานานเกินกำหนด (DEADLINE_EXCEEDED) กรุณาตรวจสอบในเมนู "ประวัติ" ก่อนว่าข้อมูลถูกบันทึกแล้วหรือไม่ แล้วค่อยลองใหม่อีกครั้ง');
+          } else {
+            onError(msg || 'เกิดข้อผิดพลาดในการเชื่อมต่อ Google Sheet');
+          }
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      return (
+        <div className="max-w-4xl mx-auto bg-white p-8 md:p-12 rounded-[3rem] shadow-xl border border-slate-100">
+          <div className="flex items-center gap-3 mb-8">
+            <div className="p-3 bg-slate-900 text-white rounded-2xl">
+              <Icon name="Send" className="w-6 h-6" />
+            </div>
+            <div className="flex-grow">
+              <h3 className="text-2xl font-black text-slate-900">{initialData ? 'แก้ไขข้อมูลการจอง' : 'แบบฟอร์มขอใช้รถ'}</h3>
+              <p className="text-slate-400 text-sm font-medium">ข้อมูลจะถูกบันทึกลง Google Sheet แจ้งเตือนผู้ดูแล และส่งอีเมลแจ้งผลอนุมัติอัตโนมัติ</p>
+            </div>
+            {initialData && onCancel && (
+              <button onClick={onCancel} className="p-2 text-slate-400 hover:text-slate-900"><Icon name="X" /></button>
+            )}
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-8">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">ผู้ขอใช้รถ *</label>
+                <input required type="text" value={formData.requester} onChange={e => setFormData({...formData, requester: e.target.value})} placeholder="ชื่อ-นามสกุล" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">ตำแหน่ง</label>
+                <input type="text" value={formData.requesterPos} onChange={e => setFormData({...formData, requesterPos: e.target.value})} placeholder="ตำแหน่งของผู้ขอใช้รถ" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-2">วัตถุประสงค์ *</label>
+              <input required type="text" value={formData.purpose} onChange={e => setFormData({...formData, purpose: e.target.value})} placeholder="เช่น ไปราชการ, ทัศนศึกษา" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-3">เลือกประเภทรถที่ต้องการ *</label>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                {VEHICLES.map(v => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => toggleVehicle(v.name)}
+                    className={cn(
+                      "px-3 py-4 rounded-2xl border text-xs font-black transition-all",
+                      selectedVehicles.includes(v.name)
+                        ? "bg-slate-900 text-white border-slate-900 shadow-lg -translate-y-0.5"
+                        : "bg-white text-slate-500 border-slate-200 hover:border-slate-400"
+                    )}
+                  >
+                    {v.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">ต้นทาง *</label>
+                <input required type="text" value={formData.origin} onChange={e => setFormData({...formData, origin: e.target.value})} className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">ปลายทาง *</label>
+                <input required type="text" value={formData.destination} onChange={e => setFormData({...formData, destination: e.target.value})} className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div className="p-6 bg-slate-50 rounded-3xl border border-slate-100 space-y-4">
+                <p className="text-xs font-black uppercase tracking-widest text-slate-700">วันเวลาเดินทางไป</p>
+                <input required type="date" value={formData.startDate} onChange={e => setFormData({...formData, startDate: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white font-bold" />
+                <input required type="time" value={formData.startTime} onChange={e => setFormData({...formData, startTime: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white font-bold" />
+              </div>
+              <div className="p-6 bg-slate-50 rounded-3xl border border-slate-100 space-y-4">
+                <p className="text-xs font-black uppercase tracking-widest text-slate-700">วันเวลาเดินทางกลับ</p>
+                <input required type="date" value={formData.endDate} onChange={e => setFormData({...formData, endDate: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white font-bold" />
+                <input required type="time" value={formData.endTime} onChange={e => setFormData({...formData, endTime: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white font-bold" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">เบอร์ติดต่อ *</label>
+                <input required type="tel" value={formData.contact} onChange={e => setFormData({...formData, contact: e.target.value})} placeholder="08x-xxx-xxxx" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">อีเมลรับแจ้งผลอนุมัติ</label>
+                <input type="email" value={formData.userEmail} onChange={e => setFormData({...formData, userEmail: e.target.value})} placeholder="name@swyl.ac.th หรือ @gmail.com" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+                <p className="text-[11px] font-medium text-slate-400 mt-1">ใส่เพื่อรับผลอนุมัติ ชื่อและเบอร์โทร พขร. อัตโนมัติ</p>
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">จำนวนผู้โดยสาร (คน)</label>
+                <input type="number" value={formData.passengers} onChange={e => setFormData({...formData, passengers: e.target.value})} placeholder="ระบุจำนวนคน" className="w-full px-5 py-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 outline-none focus:border-brand-primary font-bold" />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="w-full bg-slate-900 text-white font-black py-4 rounded-[2rem] shadow-xl hover:bg-brand-primary transition-all disabled:opacity-60 flex items-center justify-center gap-3 text-lg"
+            >
+              {isSubmitting ? <Icon name="Loader2" className="w-6 h-6 animate-spin" /> : <Icon name="Send" className="w-5 h-5" />}
+              {isSubmitting ? 'กำลังบันทึกข้อมูล...' : 'ยืนยันคำขอใช้รถ'}
+            </button>
+          </form>
+        </div>
+      );
+    }
+
+    window.SWYL.BookingForm = BookingForm;
+  })();
+</script>

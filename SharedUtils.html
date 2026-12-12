@@ -1,0 +1,1364 @@
+<!-- ฟังก์ชันกลาง ค่าคงที่ วันที่ พ.ศ. ไอคอน กราฟ และการส่งออก PDF -->
+<script type="text/babel">
+  const { useState, useEffect, useRef } = React;
+
+  const RETRYABLE_GAS_FNS = {
+    getInitialData: true,
+    getBookingType3Pdf: true,
+    ensureBookingType3Pdf: true
+  };
+
+  function isTransientDeadlineError(err) {
+    const msg = String(err && err.message ? err.message : err || '');
+    return /DEADLINE_EXCEEDED|UNAVAILABLE|reading from storage|พื้นที่เก็บข้อมูล/i.test(msg);
+  }
+
+  function gasRun(fnName, ...args) {
+    const maxAttempts = RETRYABLE_GAS_FNS[fnName] ? 2 : 1;
+    function attemptCall(attempt) {
+      return new Promise((resolve, reject) => {
+        if (typeof google === 'undefined' || !google.script || !google.script.run) {
+          reject(new Error('ไม่พบ google.script.run (กรุณาเปิดผ่าน Google Apps Script Web App)'));
+          return;
+        }
+        google.script.run
+          .withSuccessHandler(resolve)
+          .withFailureHandler((err) => {
+            if (attempt < maxAttempts && isTransientDeadlineError(err)) {
+              setTimeout(() => attemptCall(attempt + 1).then(resolve, reject), 1200);
+            } else {
+              reject(err);
+            }
+          })[fnName](...args);
+      });
+    }
+    return attemptCall(1);
+  }
+
+  const VEHICLES = [
+    { id: 'van-old', name: 'รถตู้ (เก่า)', plate: 'นข 1020 ยะลา' },
+    { id: 'van-new', name: 'รถตู้ (ใหม่)', plate: 'นข 1812 ยะลา' },
+    { id: 'pickup', name: 'รถกระบะ', plate: 'กฉ 2496 ยะลา' },
+    { id: 'bus', name: 'รถบัส', plate: '40-0209 ยะลา' },
+    { id: 'truck', name: 'รถ 6 ล้อ', plate: '40-0208 ยะลา' },
+  ];
+
+  const THAI_MONTHS_FULL = [
+    'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
+    'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'
+  ];
+  const THAI_MONTHS_SHORT = [
+    'ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.',
+    'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'
+  ];
+  const DAYS_TH = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
+  const CHART_COLORS = ['#1E93AB', '#25a5c2', '#80DEEA', '#00838F', '#6366f1', '#f59e0b'];
+
+  const SATISFACTION_LEVELS = {
+    1: { label: 'ต้องปรับปรุง', badge: 'bg-red-50 text-red-600 border-red-200' },
+    2: { label: 'พอใช้', badge: 'bg-orange-50 text-orange-600 border-orange-200' },
+    3: { label: 'ปานกลาง', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
+    4: { label: 'ดี', badge: 'bg-emerald-50 text-emerald-600 border-emerald-200' },
+    5: { label: 'ดีมาก / ประทับใจ', badge: 'bg-emerald-100 text-emerald-700 border-emerald-300' }
+  };
+
+  const SATISFACTION_TAGS = [
+    'ขับขี่ปลอดภัย',
+    'สุภาพเป็นกันเอง',
+    'ตรงต่อเวลา',
+    'รถสะอาดเรียบร้อย',
+    'เส้นทางแม่นยำ'
+  ];
+
+  function getClientId() {
+    try {
+      let id = localStorage.getItem('swyl_client_id');
+      if (!id) {
+        id = 'u_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+        localStorage.setItem('swyl_client_id', id);
+      }
+      return id;
+    } catch (e) {
+      return 'guest';
+    }
+  }
+
+  const MY_BOOKING_IDS_KEY = 'swyl_my_booking_ids';
+
+  function getMyBookingIds() {
+    try {
+      const raw = localStorage.getItem(MY_BOOKING_IDS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function addMyBookingId(id) {
+    if (!id) return [];
+    try {
+      const cleanId = String(id).trim();
+      if (!cleanId) return getMyBookingIds();
+      const next = [cleanId, ...getMyBookingIds().filter(x => x !== cleanId)].slice(0, 50);
+      localStorage.setItem(MY_BOOKING_IDS_KEY, JSON.stringify(next));
+      return next;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function getDriverPhone(drivers, booking) {
+    if (!Array.isArray(drivers) || !booking) return '';
+    const byId = booking.driverId ? drivers.find(d => d && d.id === booking.driverId) : null;
+    if (byId && byId.phone) return String(byId.phone).trim();
+    const byName = booking.driverName ? drivers.find(d => d && d.name === booking.driverName) : null;
+    return byName && byName.phone ? String(byName.phone).trim() : '';
+  }
+
+  function getBookingStatusMeta(status) {
+    if (status === 'approved') {
+      return {
+        label: 'อนุมัติแล้ว',
+        badgeClass: 'bg-emerald-100 text-emerald-700 border-emerald-200',
+        dotClass: 'bg-emerald-500'
+      };
+    }
+    if (status === 'rejected') {
+      return {
+        label: 'ไม่อนุมัติ',
+        badgeClass: 'bg-red-100 text-red-700 border-red-200',
+        dotClass: 'bg-red-500'
+      };
+    }
+    if (status === 'cancelled') {
+      return {
+        label: 'ยกเลิกแล้ว',
+        badgeClass: 'bg-slate-200 text-slate-600 border-slate-300',
+        dotClass: 'bg-slate-400'
+      };
+    }
+    return {
+      label: 'รออนุมัติ',
+      badgeClass: 'bg-amber-100 text-amber-700 border-amber-200',
+      dotClass: 'bg-amber-500'
+    };
+  }
+
+  function getBookingStatusUrl(webAppUrl, bookingId) {
+    const base = (webAppUrl && String(webAppUrl).trim()) || `${window.location.origin}${window.location.pathname}`;
+    if (!bookingId) return base;
+    const sep = base.indexOf('?') !== -1 ? '&' : '?';
+    return `${base}${sep}bookingId=${encodeURIComponent(String(bookingId))}`;
+  }
+
+  function getDriverTripUrl(webAppUrl, bookingId) {
+    const base = (webAppUrl && String(webAppUrl).trim()) || `${window.location.origin}${window.location.pathname}`;
+    const sep = base.indexOf('?') !== -1 ? '&' : '?';
+    if (!bookingId) return `${base}${sep}view=driver-trip`;
+    return `${base}${sep}view=driver-trip&bookingId=${encodeURIComponent(String(bookingId))}`;
+  }
+
+  function getDriverRatingUrl(webAppUrl, driverId) {
+    const base = (webAppUrl && String(webAppUrl).trim()) || `${window.location.origin}${window.location.pathname}`;
+    const sep = base.indexOf('?') !== -1 ? '&' : '?';
+    if (!driverId) return `${base}${sep}view=rate-driver`;
+    return `${base}${sep}view=rate-driver&driverId=${encodeURIComponent(String(driverId))}`;
+  }
+
+  async function copyTextSafe(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+  function toDateInput(d) {
+    const dt = new Date(d);
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+  function toTimeInput(d) {
+    const dt = new Date(d);
+    return `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  }
+  function toDateTimeLocal(d) {
+    return `${toDateInput(d)}T${toTimeInput(d)}`;
+  }
+  function formatThaiDate(dateInput) {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return '-';
+    return `${d.getDate()} ${THAI_MONTHS_FULL[d.getMonth()]} ${d.getFullYear() + 543}`;
+  }
+  function formatThaiShortDate(dateInput) {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return '-';
+    const yr = String(d.getFullYear() + 543).slice(-2);
+    return `${d.getDate()} ${THAI_MONTHS_SHORT[d.getMonth()]} ${yr}`;
+  }
+  function formatTimeHM(dateInput) {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return '-';
+    return `${pad2(d.getHours())}.${pad2(d.getMinutes())}`;
+  }
+  function getUsageStatus(start, end, now) {
+    const s = new Date(start).getTime();
+    const e = new Date(end).getTime();
+    const n = now.getTime();
+    if (e < n) return 'completed';
+    if (n >= s && n <= e) return 'active';
+    return 'upcoming';
+  }
+  function cn(...classes) {
+    return classes.filter(Boolean).join(' ');
+  }
+
+  function Icon({ name, className = 'w-5 h-5' }) {
+    const ref = useRef(null);
+    useEffect(() => {
+      if (!ref.current || !window.lucide || !window.lucide.icons) return;
+      const iconNode = window.lucide.icons[name];
+      if (!iconNode) return;
+      ref.current.innerHTML = '';
+      const svg = window.lucide.createElement(iconNode);
+      if (className) svg.setAttribute('class', className);
+      ref.current.appendChild(svg);
+    }, [name, className]);
+    return <span ref={ref} className="inline-flex items-center justify-center shrink-0" />;
+  }
+
+  function ChartCanvas({ type, data, options, height = 300 }) {
+    const canvasRef = useRef(null);
+    const chartRef = useRef(null);
+
+    useEffect(() => {
+      if (!canvasRef.current || !window.Chart) return;
+      if (chartRef.current) {
+        chartRef.current.destroy();
+      }
+      chartRef.current = new window.Chart(canvasRef.current, {
+        type,
+        data,
+        options: Object.assign({
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { font: { family: 'Kanit', weight: 'bold' } } } }
+        }, options || {})
+      });
+      return () => {
+        if (chartRef.current) chartRef.current.destroy();
+      };
+    }, [type, JSON.stringify(data), JSON.stringify(options)]);
+
+    return (
+      <div style={{ height: height + 'px', width: '100%' }}>
+        <canvas ref={canvasRef} />
+      </div>
+    );
+  }
+
+  let cachedEmbeddedFontCss = null;
+
+  async function getEmbeddedFontCss(sampleEl) {
+    if (cachedEmbeddedFontCss) return cachedEmbeddedFontCss;
+    try {
+      const fontCssUrl = 'https://fonts.googleapis.com/css2?family=Kanit:wght@400;500;600;700&family=Sarabun:wght@300;400;500;600;700&display=swap';
+      const resp = await fetch(fontCssUrl, { mode: 'cors' });
+      if (resp.ok) {
+        let cssText = await resp.text();
+        const urlMatches = Array.from(new Set(cssText.match(/https:\/\/fonts\.gstatic\.com\/[^)"']+/g) || []));
+        const replacements = await Promise.all(urlMatches.map(async (fontUrl) => {
+          try {
+            const fResp = await fetch(fontUrl, { mode: 'cors' });
+            if (!fResp.ok) return [fontUrl, null];
+            const blob = await fResp.blob();
+            const dataUrl = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(reader.result);
+              reader.onerror = reject;
+              reader.readAsDataURL(blob);
+            });
+            return [fontUrl, dataUrl];
+          } catch (e) {
+            return [fontUrl, null];
+          }
+        }));
+        replacements.forEach(([fontUrl, dataUrl]) => {
+          if (dataUrl) {
+            cssText = cssText.split(fontUrl).join(dataUrl);
+          }
+        });
+        if (cssText.indexOf('data:') !== -1) {
+          cachedEmbeddedFontCss = cssText;
+          return cachedEmbeddedFontCss;
+        }
+      }
+    } catch (e) {
+      console.warn('Direct font embedding fallback:', e);
+    }
+    try {
+      if (sampleEl && window.htmlToImage && window.htmlToImage.getFontEmbedCSS) {
+        const fallbackCss = await window.htmlToImage.getFontEmbedCSS(sampleEl, { cacheBust: false });
+        if (fallbackCss) {
+          cachedEmbeddedFontCss = fallbackCss;
+          return cachedEmbeddedFontCss;
+        }
+      }
+    } catch (e) {
+      console.warn('getFontEmbedCSS fallback failed:', e);
+    }
+    return undefined;
+  }
+
+  async function downloadElementAsPdf(elementId, filename, landscape = false) {
+    const el = document.getElementById(elementId);
+    if (!el || !window.htmlToImage || !window.jspdf) {
+      throw new Error('ไม่สามารถสร้าง PDF ได้ในขณะนี้');
+    }
+
+    try {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+      if (document.fonts && document.fonts.load) {
+        await Promise.allSettled([
+          document.fonts.load('400 12px Sarabun'),
+          document.fonts.load('700 16px Sarabun'),
+          document.fonts.load('400 14px Kanit')
+        ]);
+      }
+    } catch (fontErr) {
+      console.warn('Font load wait warning:', fontErr);
+    }
+
+    const { jsPDF } = window.jspdf;
+    const pdf = new jsPDF({ orientation: landscape ? 'l' : 'p', unit: 'mm', format: 'a4' });
+    const pdfWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+
+    const pageEls = el.querySelectorAll('[data-pdf-page="true"]');
+    const sampleNode = (pageEls && pageEls.length > 0) ? pageEls[0] : el;
+    const fontEmbedCSS = await getEmbeddedFontCss(sampleNode);
+
+    if (pageEls && pageEls.length > 0) {
+      for (let i = 0; i < pageEls.length; i++) {
+        if (i > 0) pdf.addPage();
+        const pageNode = pageEls[i];
+        const w = pageNode.offsetWidth || pageNode.clientWidth;
+        const h = pageNode.offsetHeight || pageNode.clientHeight;
+        const canvas = await window.htmlToImage.toCanvas(pageNode, {
+          pixelRatio: 2,
+          backgroundColor: '#ffffff',
+          cacheBust: false,
+          skipFonts: false,
+          fontEmbedCSS: fontEmbedCSS,
+          width: w || undefined,
+          height: h || undefined,
+          style: { boxShadow: 'none', margin: '0' }
+        });
+        const imgData = canvas.toDataURL('image/png');
+        let imgW = pdfWidth;
+        let imgH = (canvas.height * imgW) / canvas.width;
+        if (imgH > pageHeight) {
+          imgH = pageHeight;
+          imgW = (canvas.width * imgH) / canvas.height;
+        }
+        const offsetX = (pdfWidth - imgW) / 2;
+        pdf.addImage(imgData, 'PNG', offsetX, 0, imgW, imgH);
+      }
+      pdf.save(filename);
+      return;
+    }
+
+    const w = el.offsetWidth || el.clientWidth;
+    const h = el.offsetHeight || el.clientHeight;
+    const canvas = await window.htmlToImage.toCanvas(el, {
+      pixelRatio: 2,
+      backgroundColor: '#ffffff',
+      cacheBust: false,
+      skipFonts: false,
+      fontEmbedCSS: fontEmbedCSS,
+      width: w || undefined,
+      height: h || undefined,
+      style: { boxShadow: 'none', margin: '0' }
+    });
+    const imgData = canvas.toDataURL('image/png');
+    const totalImgHeight = (canvas.height * pdfWidth) / canvas.width;
+
+    let heightLeft = totalImgHeight;
+    let position = 0;
+
+    pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, totalImgHeight);
+    heightLeft -= pageHeight;
+
+    while (heightLeft > 0) {
+      position = heightLeft - totalImgHeight;
+      pdf.addPage();
+      pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, totalImgHeight);
+      heightLeft -= pageHeight;
+    }
+
+    pdf.save(filename);
+  }
+
+  function exportBookingsTablePdf(bookings, title) {
+    if (!window.jspdf) return alert('ไม่พบตัวสร้าง PDF');
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF();
+    doc.setFontSize(16);
+    doc.text(title || 'Vehicle Booking Report', 14, 20);
+    const rows = bookings.map((b, i) => [
+      i + 1,
+      b.requester,
+      `${formatThaiDate(b.start)} ${formatTimeHM(b.start)}`,
+      b.destination,
+      b.vehicles,
+      b.status === 'approved' ? 'อนุมัติ' : b.status === 'pending' ? 'รออนุมัติ' : 'ยกเลิก/ปฏิเสธ'
+    ]);
+    doc.autoTable({
+      head: [['#', 'ผู้ขอ', 'วันเดินทาง', 'จุดหมาย', 'รถ', 'สถานะ']],
+      body: rows,
+      startY: 28,
+      styles: { fontSize: 9 },
+      headStyles: { fillColor: [15, 23, 42] }
+    });
+    doc.save(`Booking_Report_${toDateInput(new Date())}.pdf`);
+  }
+
+  function downloadBase64Pdf(base64, fileName) {
+    const binStr = atob(base64);
+    const len = binStr.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName || 'Type3_Report.pdf';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  async function renderPdfBytesToImages(bytes) {
+    const pdfjs = window.pdfjsLib;
+    if (!pdfjs) return null;
+    try {
+      if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
+        pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+      }
+      const loadingTask = pdfjs.getDocument({
+        data: bytes.slice(0),
+        disableWorker: true,
+        cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/',
+        cMapPacked: true
+      });
+      const pdfDoc = await loadingTask.promise;
+      const images = [];
+      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+        const page = await pdfDoc.getPage(pageNum);
+        const viewport = page.getViewport({ scale: 2 });
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+        images.push(canvas.toDataURL('image/png'));
+      }
+      return images;
+    } catch (renderErr) {
+      console.warn('PDF.js preview render failed:', renderErr);
+      return null;
+    }
+  }
+
+  const GARUDA_BASE64 = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0NjAgNDgzIj48cGF0aCBkPSJNMjI5Ljk5MyAyMjcuMDQzYy0uMTM5LS44NjUuMDg1LTIuNDgyLjUwNi0zLjY0Ni40ODctMS4zNDYtLjAwMy00LjE3MS0xLjA5MS02LjI4NS0xLjA4Ny0yLjExNC0yLjc0MS00LjA3Ny0zLjY3NS00LjM2Mi0uOTMzLS4yODQtOS40NTggNy41OTQtMTAuOTYzIDguMzExLTEuNTA2LjcxNy0zLjgzOCAxLjc3My01LjE4MiAyLjM0Ni0xLjM0My41NzItMi44NTcuNzE4LTMuMzY0LjMyNC0uNTA3LS4zOTQuOTA4LTMuMTQ4IDMuMTQ1LTUuOTU5IDIuMjM3LTIuODExIDUuOTktNi45OTEgOC4zMzYtOS4yODcgMi4zNDYtMi4yOTYgNC4zMDEtNC4yMDMgNC4zNDQtNC4yMzguMDQzLS4wMzUtMi41MTggMS4wNjMtNS42ODYgMi40NDEtMy4xNjggMS4zNzgtNi4yNzYgMi42NjMtNi45NjcgMi44NjUtLjkxOC4yNjktMi42MjggMS4yNzMtMy44IDEuNjk0LS42NzQuMjQzLTEuMzgyLjM0Ny0xLjU3My4yMzFzLjAwNC0uMzUuNDI5LS41MjhjLjgyNS0uMzQ1IDcuMTM1LTMuMDQgOC41MjYtMy42NTIgMS4zOTEtLjYxMiA0LjI0LTEuODggNi4zMzEtMi44MTcgMi4wOTEtLjkzNiAzLjg0OC0xLjg0OCA0LjEwNy0yLjEybC4yNTYtLjI3Mi0uNzY0LjExYy0xLjAyMi4xNDgtMy4wMTUuMTY2LTUuOTM4LjA0OS0yLjkyMi0uMTE2LTUuNDExLS4yMDctNS41MzEtLjIwMnMtMi42MzYtLjAzOC01LjU2OC0uMDgyYy0yLjkzMi0uMDQ0LTYuOC0uMjM4LTguNTk1LS40MzFzLTcuMTY1LS44ODEtMTEuOTMzLTEuNTM1Yy00Ljc2Ny0uNjU0LTkuNDExLTEuMzY3LTEwLjMzMS0xLjY0Ny0uOTItLjI3OS0yLjcwNCAxLjgyNC0yLjc0MSAyLjM2OS0uMDQ3LjcwOCAxLjcwNyAzLjIzMyAyLjY2NyA0LjY0OS45NjEgMS40MTUgMS43MDMgMi4yMDkgMS42NSA0LjY3Ny0uMDUzIDIuMzUtMS4xMTIgNC4xNzctMi4zNTQgNC4wNTktMS4yNDMtLjExOC0yLjg4Ni0uOTUyLTMuNjUzLTUuMDE5LS43NjgtNC42NzYtMS4zOTgtMTAuNjM2LTEuNC0xMy4yNDJsLS4wMDQtNC43MzkgNS4yMjcgMS4yMzdjMi44NzUuNjggNy43MDEgMS44ODQgMTAuNzI0IDIuNjc3IDMuMDIzLjc5MyA2LjE1OSAxLjU5MiA2Ljk2OCAxLjc3NC44MS4xODIgMi40Ny40NDIgMy42ODguNTc4IDEuMjE4LjEzNiAzLjI5Mi4zNTcgNC42MDkuNDkxIDEuMzE3LjEzNCAzLjg5OC40MTEgNS43MzUuNjE0IDEuODM3LjIwNCA1Ljk0NS42ODkgOS4xMzEgMS4wNzhsNS43OTIuNzA3LTcuMDcyIDUuNjAyYy0zLjg5IDMuMDgyLTkuMzQgNy4zODctMTIuMTEzIDkuNTY3LTIuNzczIDIuMTgtNy4wNjEgNS42NTYtOS41MjkgNy43MjRzLTQuNTYyIDMuOTM0LTQuNjY1IDQuMTQ4Yy0uMTU4LjMyOS44MjktLjgyOCAyLjE5Ni0yLjU3NCAxLjM2Ny0xLjc0NiAzLjMyLTQuMzE3IDQuMzQyLTUuNzA5IDEuMDIyLTEuMzkzIDUuMTYxLTcuMDU0IDkuMjA0LTEyLjU3NyA0LjA0My01LjUyNCA4LjMxOS0xMS4zODUgOS41MDMtMTMuMDIyIDEuMTgzLTEuNjM3IDEuMTUyLTQuMDAxLS4wNjktNS4yNTMtMS4yMjEtMS4yNTEtMS4zOTktMS41MzgtMy45NTYtNS40MDQtMi41NTctMy44NjgtNi4xOS04Ljk1LTguMDcyLTExLjI5OHMtNC4zMzctNS40Mi01LjQ5Ny02LjgyOGMtMS4xNi0xLjQwOC0xLjY3Ny0xLjg0Ny0xLjE0OS0uOTc0LjUzLjgzMiAzLjM4MiA1LjgyNiA2LjM0IDExLjEyIDMuOTU3IDcuMDgzIDguMTI0IDEzLjk4MSA5LjI2IDE1LjMzMyAxLjEzNiAxLjM1MSAyLjMzIDMuODAxIDIuNjUxIDUuNDQzLjMyIDEuNjQyLS43MzQgMS43MTItMi4zNDIgMi4wMjctMS42MDguMzE1LTQuMzE3LjkyOC02LjAyIDEuMzY0LTEuNzA0LjQzNi0zLjE1OS0uMTk0LTMuMjM1LTEuNDAxLS4wNzUtMS4yMDYgMS40NDctMy45MTkgMy4zODMtNi4wMjggMS45MzctMi4xMSA0LjYxOC00Ljc5NSA1Ljk1OC01Ljk2NyAxLjM0MS0xLjE3MyAzLjg5NC0zLjU2MiA1LjY3NC01LjMxMiAxLjc4LTEuNzUxIDMuMzYxLTMuMjI1IDMuNTE1LTMuMjc1LjE1NC0uMDUxLS40MjMtLjA0My0xLjI4NC4wMTlzLTEuNTY5LjEyMi0xLjU3My4xNDRjLS4wMDQuMDIyLjI2LjE4OS41ODguMzczLjMyNy4xODMuNjE2LjU0My42NC43OTlzLjI2MiAxLjM0MS41MzMgMi40MWMuMjcxIDEuMDY5LjQ0OCAxLjk0NC4zOTIgMS45NDRzLTEuMTEtMS40NTEtMi4zMzYtMy4yMjVjLTEuMjI3LTEuNzczLTIuNTI4LTMuMjgyLTIuODkyLTMuMzU0LS4zNjMtLjA3MS00LjA3IDEuOTMtOC4yMzggNC40NDgtNC4xNjggMi41MTctOC40MDcgNC45OTgtOS40MTggNS41MTMtMS4wMTEuNTE0LTIuMjk4IDEuMTE2LTIuODYxIDEuMzM3cy0xLjA0OC4zMS0xLjA4LjE5NmMtLjAzMS0uMTEzLjQyNS0uOTQ3IDEuMDEzLTEuODUzLjU4Ny0uOTA1IDEuNDgzLTEuOTU4IDEuOTkzLTIuMzM5LjUwOS0uMzc5LTIuMTk4IDEtNi4wMTYgMy4wNjQtMy44MTcgMi4wNjQtOC4xNiA0LjAyOC05LjY1MSA0LjM2NC0xLjQ5MS4zMzYtMi44MzguNzA3LTIuOTkxLjgyM3MtMS4zNDEgMS4zNzMtMy4wMDMgMi43OTNjLTMuMzIzIDIuODM1LTcuMTIzIDUuNzczLTguNDQ1IDYuNTMtMS4zMjIuNzU3LTMuNzE1IDIuNDcxLTUuMzE5IDMuODA5LTEuNjA0IDEuMzM3LTIuOTY0IDIuMjk1LTMuMDI0IDIuMTI5LS4wNi0uMTY2Ljg5NS0uOTczIDIuMTItMS43OTJzMy4zMzItMi42MTggNC42OTktMy45OTljMS4zNjctMS4zODEgMi45MDEtMi44NTggMy40MS0zLjI4NHMuOTM1LS45NDEgLjk0OC0xLjE0M2MuMDEzLS4yMDMtLjk3OS40MjUtMi4yMDUgMS4zOTctMS4yMjcgLjk3My0zLjEzNyAyLjIzNy00LjI0NCAyLjgxLS44MjcuNDI4LTEuOTk0IDEuMDI4LTIuNTkzIDEuMzM1LS41OTkuMzA3LTMuMDg1IDEuNjc4LTUuNTI0IDMuMDUycy01LjAxNyAyLjg0NC01LjUwNCAzLjI2N2MtLjUwNS40NDEtMS4wNDIuNTEyLTkuNTU4LjMtOC41MTctLjIxMi0xNy4xNjktLjYyMS0xOS4yMjctLjkxLTQuMjktLjYwMi01LjEzMi0xLjQyNi0yLjI0Mi0yLjE4MSAxLjk3Ny0uNTE2IDQuODE4LTEuMzM1IDYuMzE1LTEuODE5IDEuNDk3LS40ODUgMi43MjItLjk5NCAyLjcyNS0xLjEzMS4wMDMtLjE0LS44MTEtLjEyNi0xLjgxLS4wMzFsLTIuNzU3LjI2MyA0LjU5My00LjE2OGMuODE2LS43MzkgMS40ODQtMS4yMjQuMTQ0LS45NjctMS4zNDYtLjI1OS02LjMzIDEuMTc1LTExLjA2NiAzLjE4Ni00LjczNiAyLjAxMS04LjU2NyAzLjcxMS04LjUyIDMuNzc3LjA0OC4wNjYgNS4wNzgtMS4yNjYgMTEuMTc4LTIuOTU4IDYuMS0xLjY5MSAxMS4xOTUtMi45OTYgMTEuMzIxLTIuODk5LjEyOC4wOTctMS42NjkgMS4xMDgtMy45OTMgMi4yNDctMi4zMjMgMS4xMzgtNC4zIDEuOTE0LTQuMzk0IDEuNzIzLS4wOTYtLjE5LjE1My0xLjYzNi41NTQtMy4yMTUuMzkyLTEuNTc3IDEuMTI4LTIuOTQ4IDEuNjM2LTMuMDQ4cy44MDgtLjI1IDEuNjY3LS4zMzNjLjg1OC0uMDgyIDIuOTk3LS4xIDQuNzUzLS4wNCAxLjc1Ny4wNjEgMy4xOTMuMjMxIDMuMTkxLjM3Ny0uMDAzLjE0OC0uNTAzIDEuMjI0LTEuMTE0IDIuMzkxLS42MDkgMS4xNjctMS43NjYgMy4xNDgtMi41NyA0LjQwM3MtMi4wOTEgMy4yMi0yLjg1OSAzLjY5NmMtLjc2OS40NzYtMS4zOTkuOTgyLTEuMzk5IDEuMTI0IDAgLjE0MSA0LjYxMi40MzkgMTAuMjQ5LjY2MnM5LjM0Mi41NSA5LjI0NS42OThjLS4xNjYuMjUyLS41Ny4yNzQtMS4yNTYuMDcxLS42ODYtLjIwMy0zLjEyNy0uMTM5LTUuNDI0LjE0MnMtNC4yNTQuNjkzLTQuMzUgMS4wMjVjLS4wOTUuMzMyLjk0My41ODUgMi4zMDguNTYxczIuNTUzLS4yNzggMi42NDctLjU2N2MuMDk0LS4yODkgMi4zNTUuOTAyIDUuMDIyIDIuNjQ4IDIuNjY4IDEuNzQ3IDQuOTI2IDMuMjA2IDUuMDE5IDMuMjQ2czIuMzMxIDAgNS4xOTYtLjA5MWM0Ljg5LS4xNTUgMTAuMjYzLS40NTIgMTEuODk1LS42NHMuODE3IDAgLjY2OS4wM2MtLjE0NC4wMzItLjA0MSAxLS4xNzUgMy41OTgtLjA3IDEuMzI2LS40NjIgMi43NDctLjg3MSAzLjE1OHMtMi0uMTI2LTMuNjAzLTEuMjI3Yy0xLjU5OS0xLjEwMS0zLjA2Mi0yLjAxIDMuMjYyLTIuMDYyIDYuMzIzLS4wNTIgMTUuNTYtLjEwOCAyMC41MjYtLjEyNCA0Ljk2Ny0uMDE1IDguODg0IDAgOC43MDQgLjA0YTIwNS42MSAyMDUuNjEgMCAwIDAgMTUuMjY0IDMuMjM2YzYuNjUgMS42NTIgMTUuMjM5IDQuNDIzIDIxLjM4NyA2Ljk0NyA0LjQ2NyAxLjgzNiA5LjM5OCA0LjIxOSAxMS43ODUgNS44bC44MTYgLjUzOSAxLjQ3OC0uMjcyYzIuNTM0LS40NjcgOC42MTctMS4zNDYgMTEuMDkxLTEuNjIyIDIuNDc1LS4yNzYgNC4zNTUtLjYwMSA0LjE3OC0uNzIzLS4xNzgtLjEyMi0xLjA0OS0uMDU1LTEuOTM3LjE0OWwtMS42MTUuMzY5IDUuOTE0LTMuMjExYzMuMjUzLTEuNzY2IDUuOTMyLTMuMTg5IDUuOTUzLTMuMTYzLjAyMS4wMjcgMi40NzUgNC4zODIgNS40NTUgOS42NzcgMi45NzkgNS4yOTUgNS40NTQgOS42OTYgNS40OTkgOS43NzkuMDQ3LjA4My45MDEtLjExNSAxLjg5OS0uNDM5Ljk5OC0uMzI0IDIuODI4LS44NDggNC4wNjctMS4xNjNzMi4xOTQtLjcxNyAyLjEyMy0uODk0Yy0uMDcyLS4xNzgtLjMxLS4yMjktLjUzLS4xMTJzLS42OTUuNTE4LTEuMDU1LjkwMWMtLjM2LjM4NC0yLjc0MSAxLjI3OC01LjI5IDIuMDE2LTQuODkxIDEuMzk3LTEwLjE5NSAzLjIyMy0xMi42NzcgNC4zODRzLTUuMjE2IDIuNDgxLTcuNjA3IDQuNDAxYy0zLjQ0NSAyLjc2Ny03LjE0NiA0LjUyNC03Ljc3OSAzLjkxMi0uOTc0LS45ODEtLjk3NC0wLjU1OS0uOTc0LTEuMjljMC0uNzMyIDIuMDQyLTMuODU2IDQuNTM5LTYuOTQ3czQuNTM5LTUuNzU4IDQuNTM5LTYuMzc5YzAtLjYyMS01LjQxLS42OTctMTIuMDIzLS4xNjktNi42MTIuNTI3LTEyLjA1NSAxLjA3OC0xMi4wOTgtMS4yMjQtMC4wNDItMC4xNDYgMS41IDEuODExIDMuNDI3IDMuNyAzLjIzOSAzLjE3NyAzLjUgMy43NDQgMy4yNzggNi44OTUtMC4xOTQgMi43NjItMC43NTYgNS40NTktMS4zNjIgNi42MzQtMC44NzkgMS43MDYtMi4yNyAzLjE1OC0zLjQyNCAzLjU2Ni0xLjE1NC40MDktMS43NzkuODk1LTEuMzg4IDEuMDgxLjUwNC4yNCAxLjQ2NC4yNTUgMi42NzcuMDQgMS44MjgtMC4zMjMgNS40NTYtNS40MTMgNi45OC05LjgwNCAxLjM5Ny00LjAyNSAyLjcyNi04LjEyOCAyLjk1NS05LjExNiAxLjQ3Mi02LjI3NyAxLjc0OC02LjQxOCAzLjQ4LTEuNzM2IDEuMTk0IDMuMjI3IDQuMzYzIDkuNDE4IDYuMzE4IDEyLjIwN3MzLjYzNSA1LjE1OSA0LjM3NiA2LjQ1OGMuNzQgMS4yOTkgMi4zNzIgNC4xNTUgMi41NTEgNi42MzQuMTcxIDIuMzczLTAuMTgyIDQuMjM0LTAuODAyIDQuMzYxLTAuNjMuMTMxLTEuOTY1LTAuNjY4LTMuMDE4LTIuMDA3LTMuMDcxLTMuOTEyLTkuMTA2LTE0Ljg4Mi05LjcyOS0xNy43MDMtMC4zNTctMS42MTUtMC44OTQtMy4yNTMtMS4xOTMtMy42MzktMC43MTctMC45MjQtMy4wNjctMS4yNDktNS4zNjQtMC43NDQtMS4wNjQuMjM1IDEuOTE4IDIuMTA0IDYuNjMgNC4xNTYgNC43MTQgMi4wNTIgMTAuMzIzIDQuMzc1IDEyLjQ2NCA1LjE2MyAxLjI4MS40NzIgMy44MjQgMS4yMjcgNS42NTQgMS42NzggNS4xMTcgMS4yNjIgMTQuNjI5IDIuODExIDIxLjMwMyAzLjQ4NCAxLjcxOS4xNzMgNC4zMDIuNDg2IDUuNzQuNjk0IDEuNDM4LjIxMiA0LjE1NS41NjUgNi4wMzguNzg1IDEuODgzLjIyIDQuMjQ5LjQ3MiA1LjI1Ny41Nmw1LjIwNS40NTQgNy4zMDcgMi4zNzUgNy4zMDcgMi4zNzUgNS43ODggMyA1Ljc4NyAzLTIuNTQ1LTMuOTI1Yy0yLjM0NS0zLjYxNS00Ljg5NC03LjY1Ny01Ljc1My05LjE1OC0wLjU3Ni0xLjAwNC0yLjc0OC00LjQ4OC0zLjM1MS01LjUwM3MtNC42MDMtOC4zMjEtOC44OTgtMTYuMjY4Yy00LjI5NS03Ljk0Ny03Ljk1Ni0xNC40NDgtOC4xMzctMTQuNDQ4cy0wLjA4OCAxLTAuNjU5IDIuNjQ4Yy0wLjM2NyAxLjA1OS0xLjg0MyA0LjQ4My0zLjI4IDcuNjA3cy0zLjIwNiA2LjE2NC0zLjkzNCA2Ljc1NWMtNi4zMTUgNS4xMjMtMTYuNjM4IDcuOTY3LTE2LjU0MiA0LjUzNy4wOTgtMy40ODIuOTE4LTguODc2IDQuNzI0LTE3LjI5MyAzLjYzOC04LjA0NSA3LjA0NS0xNC42NzUgNy41NjktMTQuNzM0LjUyNC0wLjA1OSA1LjkxNiA4LjUyNiA5LjQ0NyAyMC4xOTQgMS4wMyAxLjYxNCAxLjEzNiA0LjI3NC4yNzggNi44OTUtMC43NzEgMjMuMDYtMS4zMzUgMjUuNDE2IDEuMTQ5IDI3LjQxNC0wLjMxLjkzMS0xLjI3NiAyLjM1Mi0yLjE0NyAzLjE1Ny0wLjg3MS44MDYtMy43MzkgMy4yNjEtNi4zNzMgNS40NTYtNS40MjcgNC41MjgtNS40NzUgNC42MjItMi42NzcgNS40MzEgMy42OTQgMS4wNjc1LjY1NCAyLjA5NiA2LjcxNyAzLjQ2NCAxLjA2MyAxLjM2NyAxLjE5MSAxLjg0Ny44ODkgMy40MTctMC42MTkgMy4yMjMtMy4zNzIgOC41NDktNC42NjQgOC45OTdzLTAuNTM5IDEuMDc5IDEuODQzIDEuNDA4YzEuNjU3LjIyOSA0Ljc4NyAxLjAxOSA2Ljk1OSAxLjc1NiA0Ljg3MiAxLjY1NyA5LjE1IDMuODQzIDkuNTQ0IDQuODcycy0wLjIzIDIuODgzLTAuMDcgNC4xNTVjLTAuMzI1IDEuMzczLTIuNTI5IDQuOTQtNC45IDI3Ljk0NyAxLjAzNCAyLjI5IDEuNDcxIDQuNDA1IDEuMTc3IDUuNjU0LTAuNjA3IDIuNTcyLTIuNzkxIDQuMTUzLTcuNjA3IDUuNDNsLTQuNDY4IDAuMTEzIDEuNzY0IDEuNDY0Yy45Ny44MDUgMi44MzggMi4yMDIgNC4xNSA0LjU0IDQuNDQ3IDEuNjkyIDcuOTA0IDMuNjc0IDkuMjkxIDUuMzg4IDEuMzg3IDEuNzE0IDEuNjk1IDMuMTU4IDEuMTExIDQuOTQ3LTAuNDM2IDEuMzM3IDEuMjY2IDEuNDQxIDkuOTUxIDAuNjA0IDguMzE5LTAuODA0IDE2Ljg1OC0xLjYxNSAxOC45NzQtMS44MTcgNC4yOTMtMC40MDcgNS45MjgtMS4xMTkgMy41OC0yLjMxNS0yLjAxMC0xLjAyMi05Ljg0OS0zLjYwMi0xNi40MzItNS40MzFsLTEuMzY5LTAuMzgxIDQuODgyLTQuNjA0Yy45NTUtMC45IDMuNTQxLTMuMjY2IDIuODI2LTQuMTQ0LTAuNzE0LTAuODc5LTMuMDY3LTAuMTctNS4zNjQuMTgzLTAuMjQ1IDAuMDM3IDEuMzEyLTEuMDYzIDMuNDU4LTIuNDQxIDIuMTQ2LTEuMzc4IDUuNDU2LTQuMjk0IDcuMzU1LTYuNDggNi4yMzUtNy4xOCAxNi44MzktMTguMjY0IDIxLjY2My0yMi42NThsMi4wMzctMS44NTMtNC44ODIgNi4xMjRjLTIuNjg0IDMuMzY4LTUuOTE2IDcuNDg4LTcuMTc5IDkuMTU4cy0zLjIzMyA0LjAxNS00LjM5NSA1LjI1M2MtMS4xNiAxLjIzNi0yLjI1OCAyLjIxOC0yLjQzOCAyLjE4MXMtMC44MTYgMC4xOTMtMS40MDkuNTE0Yy0wLjU5Mi4zMjItMi40IDIuMDY0LTQuMDE1IDMuODcxLTEuNjE1IDEuODA3LTMuNTgyIDQuNDU2LTQuMzc0IDUuODg2LTAuNzkxIDEuNDI5IDIuMjktMC4wMDQgNi44NTYtMy4xODkgNC41NjYtMy4xODQgOC44NTUtNi4zNTcgOS41MzAtNi40NDEgNC4wNDctMy4xMDggNS41MzEtMy4xODEgMy41ODEtMC4xNzctMS45NDcgMy4wMDYtNC4wMzMgNi4wNTktNC42MzYgNi43ODQtMS4yMjcgMS40NzYtMC4xNTQgNC41MTQgMi4zMjUgNi4zNzEgMi40OCAxLjg1NiA0LjQyNyAzLjM2NCA0LjMyNSAzLjM1MS0wLjEwMi0wLjAxMy0xLjAyMSAyLjIxOC0yLjA0IDQuOTU3LTQuMjkzIDExLjUxOS04LjU4NCAyMS44LTYuNzY0IDMxLjY5NiAwLjg3IDQuNzM2IDEuNDM0IDUuMjI0IDMuODMgMy4yNTkgMS41NTItMS4yODEgNC41MzctMy42NjQgNi41MzQtNS4yOTUgMTYuODE3LTEzLjA5MSAyNC45MDEtMTkuMjY0IDI0Ljk5Ny0xOS4yNjRhMzg1LjQ4MiAzODUuNDgyIDAgMCAwIDE5Ljc2OC0xMy4yMjRjMi45MjMtMi4yOTUgNS40My00LjI1NyA1LjU1MS00LjM2MXMxLjgxNiAyLjQ4MyAzLjcwMyA1LjY1NGwzLjQzMiA1Ljc2Ni0yLjgzMy00LjM4NWMtMS41NTgtMi40MS00LjY1OC03LjQwMDQtNS44ODktOS0xLjIyNy0xLjY2MS0xLjM5LTEuNzc2LTAuNjg2LTUuMzk4IDAuODItNC4yMTcgMS41OTItOC4yNzkgMi4yMzUtMjAuMTk0IDAuNDU0LTMuMzA0IDEuNTk2LTUuOTU5IDQuNjA5LTkuMTU4IDIuMDI4LTIuMTU5IDMuMjE0LTMuOTg3IDMuMjM1LTUuMDE5IDAuMDI0LTEuMTc5LTEuNDQ4LTEuNDA4LTQuNDgzLTAuNzEtNS4xMjUgMS4xNTEtNy45MTkgMS42MDctOC4wNjcgMS4zMTRzMC41NjQtNC4wNzMgMi4zNjgtOC41OTVjNS42MjctMTQuMTE3IDUuNTg4LTE1LjcxMy0wLjUxMS0yMi42NTgtMS4yOTktMS40NzktMy45MzQtMy43NTQtNi4xNTgtNS42NTRzLTQuODk4LTQuMjM0LTYuNDQ3LTUuNTI0Yy0zLjQ4My0yLjkwNC03LjY1Ny01Ljc1My04LjUyNi02LjQ3NnMtMC45ODEtMC45NjEtMC40NTQtNS42ODZjMC41MjctNC43MjcgMS4wMTktMC44NDUgMS4wOTEtMC44NDUgMC4wNzMgMC0wLjUgMS44MTgtMS4yNjYgNC4wNDMtMC43NjYgMi4yMjctNC42MjggOS40NTMtOC41ODQgMTYuMDU3LTMuOTU2IDYuNjA2LTcuNDMxIDEyLjI4NS03LjcyNCAxMi42MjEtMC4yOTMuMzM3LTAuNjU4IDEuMTY1LTAuODEyIDEuODM3cy0wLjI4MSAxLjIxMi0wLjI4MSAxLjI1Yy0wLjAwMyAwIDguODgyLTYuMjY5IDkuMDI2LTYuNDM5IDAuODk3LTEuMDQ5IDAuMjAxIDYuMzM4IDIuNjc3IDIyLjY1OCAwLjI5OSAxLjk3MSAwLjY3NyA0LjE1NiAwLjgzNyA0Ljg1NCAwLjE1OS42OTYtMS4wOTYgMy4xNTgtMi43ODkgNS40Ny0xLjY5MiAyLjMxMS0zLjM4MiA0Ljg5NS0zLjc1NCA1Ljc0LTAuMzczIDAuODQzLTAuNzU1IDEuNTMzLTAuODQ3IDEuNTMycy0xLTAuOTMxLTIuMDEyLTIuMDY0Yy0xLjAxMy0xLjEzMS0xLjg0LTIuMDYtMS44NC0yLjA2NX0wLjA5Mi0zLjE2OSAwLjIxOC03LjAyOGMwLjEyNi0zLjg1OSAwLjI3My03LjI5NSAwLjMyNi03LjYzOSAwLjE1OS0xLjAyMiAxLjEzNC00LjAwNSAyLjE2NC02LjYzNCAxLjAyOC0yLjYyOCAxLjkxLTUuMDc5IDEuOTY0LTUuNDQzIDAuMDUzLTAuMzYzLTAuOTg1IDAuNTgzLTIuMzA3IDIuMTA0LTEuMzIxIDEuNTE5LTIuODQzIDMuNDE3LTMuMzgyIDQuMjE3LTAuOTc5IDEuNDQ5LTQuMjM0IDYuNTI4LTcuMjU0IDExLjMyMS0zLjYyNCA1Ljc1Ni01LjQ5OSA4LjIzNi01LjQ5OSA3LjI1NHptLTE1LjUyMyAzMS4xNGE0NDUuMTg4IDQ0NS4xODggMCAwIDAtMTAuMzggNi43MzRjLTUuNTI0IDMuNjAyLTEzLjMyNCA4LjUyNi0xMi45NDggOC45MDIgMC4wMyAwLjAzIDIuMTA0LTIuOTE0IDQuNjA5LTYuNTM5IDIuNTAzLTMuNjI1IDcuOTY3LTEwLjE5MiA5LjI2LTExLjM5MSAwLjgxMi0wLjc1My0wLjc2NCAxLjA2OC0zLjUxNSA0LjA2Mi0zLjY2OSA0LjAwMS05LjIzIDEwLjE2NC0xNC4wOTIgMTcuMzA4LTQuODYzIDcuMTQ2LTcuNDg4IDEwLjYzNi02LjU3NCA4LjcyMiAxLjMyMi0yLjc5OCAxMC44MS0xNC44ODIgMTYuMTEtMjAuMzAyIDQuMDE1LTQuMTA3IDYuNzE3LTUuOTA2IDcuMzA3LTQuODM2em0xMS44MCA1LjAyYi0xLjE5MiA1LTIuMjM1IDguNzctMy4zNjQgMTAuMjE0LTIuMDk2IDIuNjgzLTMuNDg0IDQuMzc4LTIuOTU1IDQuMzgzIDAuMTU5IDAuMDA0IDMuODM0LTIuMjk2IDguMTUzLTUuMTE3IDQuMzE4LTIuODIyIDcuOTk4LTUuNDA3IDguMTc5LTUuNzQyIDAuMTc5LTAuMzM3LTAuNjU3IDEtMS44NTcgMi45NzgtMi42MDEgNC4yNTEtNS40ODQgOC43NDgtNi40MDcgOS45OTEtMC45MjIgMS4yNDItMC40MSAxLjE4NCAwLjI4MyAwLjQzOSAxLjkxOC0yLjA2MiA4LjI0Mi04Ljc5MSAxMy44Ny0xNC43NjEgMi41MjktMi42ODMgNC4zNjEtNC4yNjcgNC4wNjgtMy41MjJzLTIuMTAxIDUuODY4LTQuMDE0IDExLjMyMWwtMy4zMCA4Ljk2em0tNC45MjctMjYuNTJjLTAuODQyIDEuNjU3LTEuNjQ3IDMuMDQ0LTEuNzkzIDMuMDgxcy0zLjQ4My00LjQzLTcuNDEtMTAuMDAxYy0zLjkzLTUuNTctMi44NC00LjI1MS0xLjM5Ny0yLjI0NHMzLjQzMiA0LjcxNSA0LjQwOCA1LjkxN2MwLjk3NCAxLjIwMyAxLjc2NyAxLjg5OSAxLjgxOSAyLjMwcy0wLjExNiAyLjU5MS0wLjMyIDQuMjQ3em0zLjk3LTAuMjU1Yy0xLjQ0OCAwLjQwNy01LjM4NCAyLjI4My04Ljc0OCA0LjE1N3MtNi4zODQgMy42MDItNi43MTQgMy44NDNjMC0wLjMwNyAzLjE3Ny03LjE0NiA3LjA3Mi0xNS4xOTdzOC4xMjgtMTYuNjc1IDkuMzA3LTE5LjE1OGMwLjc3Ni0xLjY1NyAxLjU0OS0zLjAzNSAxLjU2OS0zLjA3MSAwLjEzOS0wLjI1MS00LjEyNCA0Ljc5Mi03LjQxMCA5LjEwNi0yLjk2NCAzLjg5My0zLjkyNCA1LjE1OS00Ljg5NCA2LjQ4Mi0wLjk3IDEuMzI2LTEuNzY4IDIuNTQyLTEuNzc5IDIuNzA2cy0wLjk0IDEuNTk5LTMuMjMgMy43MzRjLTEuNjA0IDEuNDk3LTUuMzI0IDUuMjU3LTguMjY0IDguMzU3bC01LjM0NiA1LjY0Mi0zLjIwNiA0LjAyNmMtMS43NjYgMi4yMTYtMy40ODUgNC4xMDYtMy44MjYgNC4yMTctMC4zNCAwLjExLTAuNDE2LTAuMDM4LTAuMTczLTAuMzI5IDAuMTY2LTAuMjAxIDAuOTUxLTEuMTU3IDEuNzQ2LTIuMTI5IDAuODIyLTEuMDExIDEuNjY3LTIuMTg4IDEuNjY3LTIuMzkzczAtNC4wNyAzLjIxNC05LjE1NmMtMy4zMjMgNS4yNTctNS45MzYgOS4xNTgtNS44MTQgOC42Njc1MC4wNDUtMC4xODIgMS40MjQtMS44OCAzLjA2My0zLjc3MXMyLjk4My0zLjQ4MiAyLjk4My0zLjc1M2MwLTAuMjcyLTMuNjM1LTIuNDMtOC4wNzYtNC44YTM2NS4zMDggMzY1LjMwOCAwIDAgMC04LjE1My00LjMwN2MtMC44OTMtMC40NDcuMjE3IDQuNDk5IDEuOTQ0IDguODk1IDEuNjI4IDQuMTQ0IDMuMDg1IDcuNjA3IDMuMjQxIDcuNjk1IDAuMTU1IDAuMDkgNC41NDYtMi44MzMgOS43NTUtNi40OTdzOS40NjctNi42NTYgOS40NjctNi42NTZzLTMuNjI0IDEuOTA5LTguMDY3IDQuMjRjLTQuNDQ1IDIuMzMxLTguMDc5IDQuNDQxLTguMDgzIDQuNjg4cy0wLjEyNiAwLjQtMC4yNzIgMC4zYy0wLjE0Ny0wLjEgNS41MzEtOC42MjggMTIuNjIxLTE4Ljk3NWwxMi44ODktMTguODE0em0tMTE1LjU0MyAxMi44MDVjLTQuMjk1LTAuNDEtNS40OC0xLjM2LTQuMzg3LTcuNjA3IDEuMDM0LTYuMTIgMS40Ny05LjA3NiAxLjUzLTEwLjIzNHMwLjEzMC0xLjEwOCAwLjE1OS0wLjE3MGMwIDAuOTI0IDIuMTA0IDMuODM0IDQuNjc3IDYuNDcxczIuMzcxIDIuNTg3IDIuOTU4IDEuNjc4Yy0wLjUyNi0wLjgxMy0xLjQyNC01LjQ4LTMuNjAyLTguNjE3LTIuMzE4LTMuMzQxLTQuMjQtNS44OTEtNC4yNzItNS42NTRzMC45MTYgMi40ODQgMi4xMDQgNS4wMjNjMS4xODkgMi41MzggMy43MDMgNy44MDcgNS41NTEgMTEuNzA4IDIuMjE0IDQuNjY0IDIuMzA2IDUuMDU2IDIuMzcyIDYuODE2aDAuMDEyYzAtMi40MSAxLjkxOC0xMC45NDkgNC4yNC0xOS4wNDNsMi4yMzUtNy43OTQtMy44MTcgNS43MTZjLTIuMSAzLjE0NS00LjIyIDYuMi02LjQwNyA5LjQ2Ny00Ljg5IDcuMzEtNS45MTYgOS4zMjYtNS4wMiA5Ljc3NXoiIHN0eWxlPSJmaWxsOiMxMzFmNDAiLz48L3N2Zz4=";
+
+  function resolveType3VehicleDisplay(booking) {
+    if (!booking) return '';
+    if (booking.licensePlate && String(booking.licensePlate).trim()) {
+      return String(booking.licensePlate).trim();
+    }
+    const raw = String(booking.vehicles || '').trim();
+    if (!raw) return '';
+    return raw.split(',').map(v => {
+      const name = v.trim();
+      const found = VEHICLES.find(item => item.name === name);
+      return found && found.plate ? `${found.name} (${found.plate})` : name;
+    }).filter(Boolean).join(', ');
+  }
+
+  function Type3OfficialForm({ booking, elementId }) {
+    if (!booking) return null;
+    const rawDate = booking.timestamp || booking.createdAt || booking.start || new Date();
+    let docDate = new Date(rawDate);
+    if (isNaN(docDate.getTime())) docDate = new Date();
+    const beYear = docDate.getFullYear() + 543;
+    const startDt = booking.start ? new Date(booking.start) : null;
+    const endDt = booking.end ? new Date(booking.end) : null;
+    const driverDisplay = (booking.driverName && booking.driverName !== '-')
+      ? booking.driverName
+      : (booking.driver && booking.driver !== '-' ? booking.driver : '');
+    const vehicleDisplay = resolveType3VehicleDisplay(booking);
+    const startTimeStr = startDt && !isNaN(startDt.getTime()) ? formatTimeHM(startDt).replace(':', '.') : '';
+    const endTimeStr = endDt && !isNaN(endDt.getTime()) ? formatTimeHM(endDt).replace(':', '.') : '';
+    const isApproved = booking.status === 'approved';
+    const isRejected = booking.status === 'rejected';
+
+    const renderField = (val, placeholder) => {
+      if (val !== undefined && val !== null && String(val).trim() !== '' && String(val).trim() !== '0') {
+        return (
+          <span className="font-bold border-b border-dotted border-black px-2 inline-block min-w-[60px] text-center leading-tight">
+            {val}
+          </span>
+        );
+      }
+      return <span className="text-slate-400 font-normal mx-1">{placeholder || '....................................'}</span>;
+    };
+
+    return (
+      <div
+        id={elementId || 'gas-builtin-type3-a4'}
+        data-pdf-page="true"
+        className="mx-auto bg-white font-sarabun text-black flex flex-col box-border shadow-lg"
+        style={{ width: '210mm', minHeight: '297mm', padding: '14mm 16mm' }}
+      >
+        <div className="relative mb-1.5 h-[1.45cm]">
+          <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[1.45cm] h-[1.45cm]">
+            <img src={GARUDA_BASE64} alt="ครุฑ" className="w-full h-full object-contain" />
+          </div>
+          <div className="absolute top-0 right-0 text-[12pt] font-bold">แบบ ๓</div>
+        </div>
+
+        <h1 className="text-center text-[18pt] font-bold mb-4">ใบขออนุญาตใช้รถส่วนกลาง</h1>
+
+        <div className="flex justify-end mb-4">
+          <div className="text-[14.5pt]">
+            วันที่ <span className="border-b border-dotted border-black px-3 font-bold">{docDate.getDate()}</span>{' '}
+            เดือน <span className="border-b border-dotted border-black px-3 font-bold">{THAI_MONTHS_FULL[docDate.getMonth()]}</span>{' '}
+            พ.ศ. <span className="border-b border-dotted border-black px-3 font-bold">{beYear}</span>
+          </div>
+        </div>
+
+        <div className="space-y-2 text-[14.5pt] leading-[1.68]">
+          <p>เรียน ผู้อำนวยการโรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา</p>
+
+          <p style={{ textIndent: '4.5rem' }}>
+            ข้าพเจ้า {renderField(booking.requester)}{' '}
+            ตำแหน่ง {renderField(booking.requesterPos, '..............................')}
+          </p>
+
+          <p>
+            โทรศัพท์ {renderField(booking.contact, '........................')}{' '}
+            ขออนุญาตใช้รถส่วนกลางไป {renderField(booking.destination)}
+          </p>
+
+          <p>
+            เพื่อ {renderField(booking.purpose, '........................................................')}{' '}
+            จำนวนผู้ร่วมเดินทาง {renderField(booking.passengers, '........')} คน (รวม พขร.)
+          </p>
+
+          <p>
+            ตั้งแต่วันที่ {startDt && !isNaN(startDt.getTime()) ? (
+              <>
+                <span className="font-bold border-b border-dotted border-black px-2 inline-block leading-tight">{formatThaiDate(startDt)}</span>{' '}
+                เวลา <span className="font-bold border-b border-dotted border-black px-2 inline-block leading-tight">{startTimeStr}</span> น.
+              </>
+            ) : '........................................ เวลา .................... น.'}
+          </p>
+
+          <p>
+            ถึงวันที่ {endDt && !isNaN(endDt.getTime()) ? (
+              <>
+                <span className="font-bold border-b border-dotted border-black px-2 inline-block leading-tight">{formatThaiDate(endDt)}</span>{' '}
+                เวลา <span className="font-bold border-b border-dotted border-black px-2 inline-block leading-tight">{endTimeStr}</span> น.
+              </>
+            ) : '........................................ เวลา .................... น.'}
+          </p>
+
+          <div className="flex flex-col items-center pt-4 ml-auto w-1/2 text-center space-y-1.5">
+            <p>ลงชื่อ ............................................................ ผู้ขออนุญาต</p>
+            <p>({renderField(booking.requester, '................................................')})</p>
+          </div>
+
+          <div className="mt-4 border-t border-black pt-3">
+            <p className="font-bold underline mb-2 text-[14.5pt]">ความเห็นหัวหน้างานยานพาหนะ</p>
+            <div className="space-y-1.5 text-[14pt]">
+              <p>
+                ได้ตรวจสอบแล้ว เห็นควรอนุญาตให้ใช้รถส่วนกลาง หมายเลขทะเบียน{' '}
+                <span className="border-b border-dotted border-black px-3 inline-block min-w-[180px] text-center font-bold">
+                  {vehicleDisplay || '....................................'}
+                </span>
+              </p>
+              <p>
+                มอบหมายให้{' '}
+                <span className="border-b border-dotted border-black px-3 inline-block min-w-[240px] text-center font-bold">
+                  {driverDisplay || '..................................................'}
+                </span>{' '}
+                เป็นพนักงานขับรถ
+              </p>
+              <div className="flex flex-wrap items-center gap-x-5">
+                <p>
+                  เลขไมล์ก่อนเดินทาง{' '}
+                  <span className="border-b border-dotted border-black px-3 inline-block min-w-[95px] text-center font-bold">
+                    {booking.startMile || ''}
+                  </span>
+                </p>
+                <p>
+                  เมื่อกลับ{' '}
+                  <span className="border-b border-dotted border-black px-3 inline-block min-w-[95px] text-center font-bold">
+                    {booking.endMile || ''}
+                  </span>
+                </p>
+                {booking.distance ? (
+                  <p className="text-[13pt]">(รวมระยะทาง <span className="font-bold">{booking.distance}</span> กม.)</p>
+                ) : null}
+              </div>
+              <div className="flex flex-col items-center pt-2 ml-auto w-1/2 text-center space-y-1">
+                <p>ลงชื่อ ............................................................</p>
+                <p className="font-bold">(นายนพนรินทร์ แก้วทา)</p>
+                <p className="text-[13.5pt]">หัวหน้างานยานพาหนะ</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 border-t border-black pt-3">
+            <p className="font-bold underline mb-2.5 text-[14.5pt]">คำสั่ง</p>
+            <div className="grid grid-cols-2 gap-6 text-[14pt]">
+              <div className="space-y-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-5 h-5 border-2 border-black rounded-sm flex items-center justify-center font-bold text-xs leading-none">
+                    {isApproved ? '✓' : ''}
+                  </div>
+                  <span>อนุญาต</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="w-5 h-5 border-2 border-black rounded-sm flex items-center justify-center font-bold text-xs leading-none shrink-0">
+                    {isRejected ? '✓' : ''}
+                  </div>
+                  <span>ไม่อนุญาต เนื่องจาก {isRejected && booking.rejectReason ? booking.rejectReason : '......................................'}</span>
+                </div>
+                <p className="pt-2">....................................................................</p>
+              </div>
+              <div className="text-center space-y-2 pt-1">
+                <p>ลงชื่อ...............................................ผู้อนุมัติ</p>
+                <p className="font-bold">(นายพนา อรัญภาค)</p>
+                <p className="px-2 leading-snug">ผู้อำนวยการโรงเรียนเฉลิมพระเกียรติ<br />สมเด็จพระศรีนครินทร์ ยะลา</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function printPortalNode(buildNodeFn) {
+    try {
+      const prev = document.getElementById('gas-print-portal');
+      if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+
+      const portal = document.createElement('div');
+      portal.id = 'gas-print-portal';
+      portal.style.display = 'none';
+      const content = buildNodeFn();
+      if (!content) return;
+      portal.appendChild(content);
+      document.body.appendChild(portal);
+      document.body.classList.add('printing-modal-only');
+
+      const cleanup = () => {
+        document.body.classList.remove('printing-modal-only');
+        const el = document.getElementById('gas-print-portal');
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        window.removeEventListener('afterprint', cleanup);
+      };
+      window.addEventListener('afterprint', cleanup);
+      setTimeout(() => {
+        window.print();
+        setTimeout(cleanup, 1500);
+      }, 60);
+    } catch (e) {
+      window.print();
+    }
+  }
+
+  function Type3PdfModal({ booking, onClose, onPdfUpdated, onFallbackWebPrint }) {
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState(null);
+    const [pdfInfo, setPdfInfo] = useState(null);
+    const [pageImages, setPageImages] = useState([]);
+    const [freshBooking, setFreshBooking] = useState(null);
+    const [useBuiltinForm, setUseBuiltinForm] = useState(false);
+    const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+    const [pdfActionError, setPdfActionError] = useState('');
+
+    useEffect(() => {
+      if (!booking) return;
+      let cancelled = false;
+
+      setLoading(true);
+      setError(null);
+      setPdfInfo(null);
+      setPageImages([]);
+      setFreshBooking(booking);
+      setUseBuiltinForm(false);
+      setPdfActionError('');
+
+      gasRun('getBookingType3Pdf', booking.id)
+        .then(async res => {
+          if (cancelled) return;
+          if (res && res.booking) {
+            setFreshBooking(res.booking);
+          }
+          if (res && res.success && res.pdfBase64) {
+            const binStr = atob(res.pdfBase64);
+            const bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) {
+              bytes[i] = binStr.charCodeAt(i);
+            }
+            setPdfInfo(res);
+            if (!booking.type3PdfUrl && res.pdfDriveUrl && onPdfUpdated) {
+              onPdfUpdated();
+            }
+            const imgs = await renderPdfBytesToImages(bytes);
+            if (!cancelled && Array.isArray(imgs)) {
+              setPageImages(imgs);
+            }
+          } else if (res && res.code === 'NO_TEMPLATE') {
+            setUseBuiltinForm(true);
+          } else {
+            setError({
+              code: res && res.code ? res.code : 'ERROR',
+              message: (res && res.message) || 'ไม่สามารถโหลดเอกสารแบบที่ ๓ จาก Google Slides ได้'
+            });
+          }
+        })
+        .catch(err => {
+          if (!cancelled) {
+            setError({ code: 'ERROR', message: err && err.message ? err.message : String(err) });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [booking && booking.id]);
+
+    if (!booking) return null;
+
+    const activeBooking = freshBooking || booking;
+    const driveUrl = (pdfInfo && pdfInfo.pdfDriveUrl) || activeBooking.type3PdfUrl || '';
+    const fileName = (pdfInfo && pdfInfo.fileName) || `แบบ3_${activeBooking.id || ''}_${activeBooking.requester || ''}.pdf`;
+
+    const handleDownloadBuiltinPdf = async () => {
+      setIsGeneratingPdf(true);
+      setPdfActionError('');
+      try {
+        await downloadElementAsPdf('gas-builtin-type3-wrapper', fileName, false);
+      } catch (err) {
+        setPdfActionError(err && err.message ? err.message : 'ไม่สามารถสร้างไฟล์ PDF ได้');
+      } finally {
+        setIsGeneratingPdf(false);
+      }
+    };
+
+    const handlePrintModal = () => {
+      if (useBuiltinForm) {
+        printPortalNode(() => {
+          const src = document.getElementById('gas-builtin-type3-a4');
+          if (!src) return null;
+          const clone = src.cloneNode(true);
+          clone.style.boxShadow = 'none';
+          clone.style.margin = '0 auto';
+          return clone;
+        });
+      } else if (pageImages.length > 0) {
+        printPortalNode(() => {
+          const wrap = document.createElement('div');
+          pageImages.forEach(src => {
+            const img = document.createElement('img');
+            img.src = src;
+            img.style.width = '210mm';
+            img.style.height = 'auto';
+            img.style.display = 'block';
+            img.style.margin = '0 auto';
+            wrap.appendChild(img);
+          });
+          return wrap;
+        });
+      }
+    };
+
+    return (
+      <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-sm no-print">
+        <div className="bg-white rounded-[2rem] max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+          <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap justify-between items-center gap-3">
+            <div>
+              <h4 className="font-black text-slate-900 text-base">เอกสารแบบที่ ๓: ใบขออนุญาตใช้รถส่วนกลาง</h4>
+              <p className="text-xs text-slate-500 font-bold">
+                {activeBooking.requester} {activeBooking.id ? `· เลขที่ #${activeBooking.id}` : ''}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {!loading && pdfInfo && pdfInfo.pdfBase64 && !useBuiltinForm && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => downloadBase64Pdf(pdfInfo.pdfBase64, fileName)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-brand-primary text-white rounded-xl text-xs font-bold hover:bg-slate-900"
+                  >
+                    <Icon name="Download" className="w-3.5 h-3.5" />
+                    ดาวน์โหลด PDF
+                  </button>
+                  {pageImages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handlePrintModal}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+                    >
+                      <Icon name="Printer" className="w-3.5 h-3.5" />
+                      พิมพ์เอกสาร
+                    </button>
+                  )}
+                </>
+              )}
+              {!loading && useBuiltinForm && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isGeneratingPdf}
+                    onClick={handleDownloadBuiltinPdf}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-brand-primary text-white rounded-xl text-xs font-bold hover:bg-slate-900 disabled:opacity-50"
+                  >
+                    <Icon name={isGeneratingPdf ? 'Loader2' : 'Download'} className={cn('w-3.5 h-3.5', isGeneratingPdf && 'animate-spin')} />
+                    {isGeneratingPdf ? 'กำลังสร้าง PDF...' : 'ดาวน์โหลด PDF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePrintModal}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+                  >
+                    <Icon name="Printer" className="w-3.5 h-3.5" />
+                    พิมพ์เอกสาร
+                  </button>
+                </>
+              )}
+              {driveUrl && (
+                <a
+                  href={driveUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold hover:bg-emerald-100"
+                >
+                  <Icon name="ExternalLink" className="w-3.5 h-3.5" />
+                  เปิดใน Google Drive
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold hover:bg-slate-200"
+              >
+                ปิด
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 md:p-6 overflow-auto bg-slate-200/80 flex-1">
+            {loading && (
+              <div className="py-20 flex flex-col items-center justify-center text-slate-500 gap-3">
+                <Icon name="Loader2" className="w-8 h-8 animate-spin text-brand-primary" />
+                <p className="text-sm font-bold">กำลังเตรียมเอกสารแบบที่ ๓ (PDF)...</p>
+              </div>
+            )}
+
+            {!loading && error && !useBuiltinForm && (
+              <div className="bg-white rounded-2xl p-8 text-center space-y-4 border border-slate-200 max-w-lg mx-auto my-6">
+                <p className="text-sm font-bold text-red-600 whitespace-pre-line">{error.message}</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setError(null); setUseBuiltinForm(true); }}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-brand-primary text-white rounded-xl text-xs font-bold hover:bg-slate-900"
+                  >
+                    <Icon name="FileText" className="w-4 h-4" />
+                    เปิดแบบฟอร์มมาตรฐาน (ดาวน์โหลด PDF / พิมพ์)
+                  </button>
+                  {driveUrl && (
+                    <a
+                      href={driveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 text-white rounded-xl text-xs font-bold"
+                    >
+                      <Icon name="ExternalLink" className="w-4 h-4" />
+                      เปิดไฟล์จาก Google Drive โดยตรง
+                    </a>
+                  )}
+                  {onFallbackWebPrint && (
+                    <button
+                      type="button"
+                      onClick={() => onFallbackWebPrint(activeBooking)}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+                    >
+                      <Icon name="Printer" className="w-4 h-4" />
+                      พิมพ์แบบ ๓ (ในเว็บ)
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {!loading && useBuiltinForm && (
+              <div className="space-y-4">
+                <div className="max-w-3xl mx-auto bg-blue-50/90 border border-blue-200 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+                  <div className="flex items-center gap-2 font-bold">
+                    <Icon name="FileCheck2" className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>แบบฟอร์มมาตรฐานในระบบ (พร้อมดาวน์โหลด PDF และสั่งพิมพ์ได้ทันที)</span>
+                  </div>
+                  <span className="text-[11px] text-blue-700">ตั้งค่าแม่แบบ Google Slides เพิ่มเติมได้ที่เมนู ผู้ดูแลระบบ</span>
+                </div>
+                {pdfActionError && (
+                  <div className="max-w-3xl mx-auto bg-red-50 border border-red-200 rounded-xl px-4 py-2 text-xs font-bold text-red-700 text-center">
+                    {pdfActionError}
+                  </div>
+                )}
+                <div id="gas-builtin-type3-wrapper" className="w-fit mx-auto">
+                  <Type3OfficialForm booking={activeBooking} elementId="gas-builtin-type3-a4" />
+                </div>
+              </div>
+            )}
+
+            {!loading && !useBuiltinForm && pdfInfo && pageImages.length > 0 && (
+              <div className="space-y-4 max-w-3xl mx-auto">
+                {pageImages.map((src, idx) => (
+                  <div key={idx} className="bg-white rounded-2xl shadow-lg overflow-hidden border border-slate-200">
+                    <img src={src} alt={`${fileName} หน้า ${idx + 1}`} className="w-full h-auto block" />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {!loading && !useBuiltinForm && pdfInfo && pageImages.length === 0 && (
+              <div className="bg-white rounded-2xl p-8 text-center space-y-4 border border-slate-200 max-w-lg mx-auto my-6">
+                <Icon name="FileText" className="w-10 h-10 text-emerald-600 mx-auto" />
+                <div>
+                  <p className="text-base font-black text-slate-900">ไฟล์ PDF แบบที่ ๓ พร้อมใช้งานแล้ว</p>
+                  <p className="text-xs text-slate-500 font-medium mt-1">{fileName}</p>
+                </div>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {pdfInfo.pdfBase64 && (
+                    <button
+                      type="button"
+                      onClick={() => downloadBase64Pdf(pdfInfo.pdfBase64, fileName)}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-brand-primary text-white rounded-xl text-xs font-bold hover:bg-slate-900"
+                    >
+                      <Icon name="Download" className="w-4 h-4" />
+                      ดาวน์โหลดไฟล์ PDF
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setUseBuiltinForm(true)}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary"
+                  >
+                    <Icon name="FileText" className="w-4 h-4" />
+                    ดูแบบฟอร์มมาตรฐานในเว็บ
+                  </button>
+                  {driveUrl && (
+                    <a
+                      href={driveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700"
+                    >
+                      <Icon name="ExternalLink" className="w-4 h-4" />
+                      เปิดใน Google Drive
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function playNotificationChime(variant = 'new') {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const notes = variant === 'new' ? [587.33, 880] : [523.25, 659.25];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const startAt = now + idx * 0.14;
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, startAt);
+        gain.gain.setValueAtTime(0.001, startAt);
+        gain.gain.exponentialRampToValueAtTime(0.12, startAt + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.24);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + 0.26);
+      });
+      setTimeout(() => { try { ctx.close(); } catch (e) {} }, 1000);
+    } catch (e) {}
+  }
+
+  function canRequestBrowserNotification() {
+    return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default';
+  }
+
+  async function requestBrowserNotificationPermission() {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    try {
+      return await Notification.requestPermission();
+    } catch (e) {
+      return Notification.permission;
+    }
+  }
+
+  function showBrowserNotification(title, body, tag, onClick) {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+    try {
+      const n = new Notification(title, {
+        body: body,
+        tag: tag || undefined,
+        icon: 'https://img2.imgbiz.com/imgbiz/logo-design.png'
+      });
+      n.onclick = () => {
+        try {
+          window.focus();
+          n.close();
+          if (onClick) onClick();
+        } catch (e) {}
+      };
+    } catch (e) {}
+  }
+
+  function createQrDataUrl(text, size = 360) {
+    if (!text || typeof window.qrcode !== 'function') return '';
+    try {
+      const qr = window.qrcode(0, 'M');
+      qr.addData(String(text));
+      qr.make();
+      const moduleCount = qr.getModuleCount();
+      const quietModules = 2;
+      const totalModules = moduleCount + quietModules * 2;
+      const cellSize = Math.max(2, Math.floor(size / totalModules));
+      const canvasSize = totalModules * cellSize;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvasSize;
+      canvas.height = canvasSize;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvasSize, canvasSize);
+      ctx.fillStyle = '#0f172a';
+      for (let r = 0; r < moduleCount; r++) {
+        for (let c = 0; c < moduleCount; c++) {
+          if (qr.isDark(r, c)) {
+            ctx.fillRect((c + quietModules) * cellSize, (r + quietModules) * cellSize, cellSize, cellSize);
+          }
+        }
+      }
+      return canvas.toDataURL('image/png');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function drawRoundedRectPath(ctx, x, y, w, h, r) {
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      return;
+    }
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  }
+
+  function DriverQrModal({ driver, webAppUrl, onClose, onOpenRatePage }) {
+    const [qrDataUrl, setQrDataUrl] = useState('');
+    const [copied, setCopied] = useState(false);
+    const [isDownloading, setIsDownloading] = useState(false);
+
+    const ratingUrl = driver ? getDriverRatingUrl(webAppUrl, driver.id) : '';
+
+    useEffect(() => {
+      if (!driver || !ratingUrl) {
+        setQrDataUrl('');
+        return;
+      }
+      setCopied(false);
+      setQrDataUrl(createQrDataUrl(ratingUrl, 360));
+    }, [driver && driver.id, ratingUrl]);
+
+    if (!driver) return null;
+
+    const handleCopy = async () => {
+      const ok = await copyTextSafe(ratingUrl);
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2500);
+      }
+    };
+
+    const handleDownloadPoster = async () => {
+      if (!ratingUrl) return;
+      setIsDownloading(true);
+      try {
+        const qrHiRes = createQrDataUrl(ratingUrl, 520);
+        if (!qrHiRes) return;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 840;
+        canvas.height = 1140;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const grad = ctx.createLinearGradient(0, 0, canvas.width, 250);
+        grad.addColorStop(0, '#0f172a');
+        grad.addColorStop(1, '#1e93ab');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, canvas.width, 250);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 34px Kanit, sans-serif';
+        ctx.fillText('แบบประเมินความพึงพอใจ พขร.', canvas.width / 2, 105);
+        ctx.fillStyle = '#bae6fd';
+        ctx.font = 'bold 24px Kanit, sans-serif';
+        ctx.fillText('โรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา', canvas.width / 2, 155);
+
+        const cardX = 70;
+        const cardY = 200;
+        const cardW = canvas.width - 140;
+        const cardH = 850;
+        ctx.fillStyle = '#ffffff';
+        drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 40);
+        ctx.fill();
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 40px Kanit, sans-serif';
+        ctx.fillText(driver.name || '', canvas.width / 2, 290);
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = 'bold 24px Kanit, sans-serif';
+        const subText = driver.vehicles && driver.vehicles.length > 0
+          ? `พนักงานขับรถยนต์ · ${driver.vehicles.join(', ')}`
+          : 'พนักงานขับรถยนต์';
+        ctx.fillText(subText.slice(0, 48), canvas.width / 2, 338);
+
+        const qrSize = 480;
+        const qrX = (canvas.width - qrSize) / 2;
+        const qrY = 385;
+        ctx.fillStyle = '#ffffff';
+        drawRoundedRectPath(ctx, qrX - 24, qrY - 24, qrSize + 48, qrSize + 48, 32);
+        ctx.fill();
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = reject;
+          img.src = qrHiRes;
+        });
+        ctx.drawImage(img, qrX, qrY, qrSize, qrSize);
+
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 30px Kanit, sans-serif';
+        ctx.fillText('สแกน QR Code เพื่อให้คะแนนดาวและคำชม', canvas.width / 2, 955);
+        ctx.fillStyle = '#64748b';
+        ctx.font = '22px Kanit, sans-serif';
+        ctx.fillText('คะแนนของท่านช่วยให้เราพัฒนาการให้บริการดียิ่งขึ้น', canvas.width / 2, 1002);
+
+        const pngUrl = canvas.toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = pngUrl;
+        a.download = `QR_ให้คะแนน_${String(driver.name || 'driver').replace(/\s+/g, '_')}.png`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch (err) {
+        console.error('Download QR poster failed:', err);
+      } finally {
+        setIsDownloading(false);
+      }
+    };
+
+    return (
+      <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
+        <div className="absolute inset-0 bg-slate-900/65 backdrop-blur-sm" onClick={onClose} />
+        <div className="relative bg-white rounded-[2.5rem] shadow-2xl p-6 md:p-8 max-w-md w-full max-h-[92vh] overflow-y-auto text-center space-y-5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="absolute top-6 right-6 p-2 text-slate-400 hover:text-slate-900 transition-colors"
+          >
+            <Icon name="X" className="w-5 h-5" />
+          </button>
+
+          <div className="space-y-2 pt-2">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-brand-primary/10 text-brand-primary text-[11px] font-black">
+              <Icon name="QrCode" className="w-3.5 h-3.5" />
+              QR Code ให้คะแนน พขร.
+            </div>
+            <h3 className="text-2xl font-black text-slate-900">{driver.name}</h3>
+            <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-500">
+              <span className="text-amber-400 text-sm">★</span>
+              <span className="text-slate-900 font-black">{driver.rating ? Number(driver.rating).toFixed(1) : '0.0'}</span>
+              <span>({driver.ratingCount || 0} รีวิว)</span>
+            </div>
+          </div>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-3xl p-5 flex flex-col items-center gap-3">
+            {qrDataUrl ? (
+              <div className="bg-white p-3 rounded-2xl shadow-sm border border-slate-100">
+                <img src={qrDataUrl} alt={`QR Code ${driver.name}`} className="w-56 h-56 block" />
+              </div>
+            ) : (
+              <div className="w-56 h-56 rounded-2xl bg-slate-100 flex items-center justify-center text-xs font-bold text-slate-400">
+                กำลังสร้าง QR Code...
+              </div>
+            )}
+            <p className="text-xs font-bold text-slate-600">
+              พิมพ์ติดภายในรถหรือแชร์ให้ผู้โดยสารสแกนเพื่อให้คะแนนได้ทันที
+            </p>
+          </div>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-2.5 flex items-center gap-2">
+            <input
+              type="text"
+              readOnly
+              value={ratingUrl}
+              className="flex-1 bg-transparent text-[11px] font-mono text-slate-600 outline-none px-2 truncate"
+            />
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 shrink-0"
+            >
+              <Icon name={copied ? 'Check' : 'Copy'} className={cn('w-3.5 h-3.5', copied && 'text-emerald-600')} />
+              {copied ? 'คัดลอกแล้ว' : 'คัดลอก'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5">
+            <button
+              type="button"
+              disabled={isDownloading || !qrDataUrl}
+              onClick={handleDownloadPoster}
+              className="w-full py-3.5 bg-slate-900 text-white rounded-2xl font-black text-sm hover:bg-brand-primary transition-all inline-flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              <Icon name="Download" className="w-4 h-4" />
+              {isDownloading ? 'กำลังสร้างไฟล์...' : 'ดาวน์โหลดป้าย QR Code (PNG)'}
+            </button>
+
+            {onOpenRatePage && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenRatePage(driver.id);
+                }}
+                className="w-full py-3 bg-amber-50 text-amber-800 border border-amber-200 rounded-2xl font-bold text-xs hover:bg-amber-100 transition-colors inline-flex items-center justify-center gap-2"
+              >
+                <Icon name="ExternalLink" className="w-3.5 h-3.5" />
+                เปิดหน้าให้คะแนนของ {driver.name}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  window.SWYL = Object.assign(window.SWYL || {}, {
+    gasRun,
+    VEHICLES,
+    THAI_MONTHS_FULL,
+    THAI_MONTHS_SHORT,
+    DAYS_TH,
+    CHART_COLORS,
+    pad2,
+    toDateInput,
+    toTimeInput,
+    toDateTimeLocal,
+    formatThaiDate,
+    formatThaiShortDate,
+    formatTimeHM,
+    getUsageStatus,
+    cn,
+    Icon,
+    ChartCanvas,
+    downloadElementAsPdf,
+    downloadBase64Pdf,
+    Type3OfficialForm,
+    Type3PdfModal,
+    exportBookingsTablePdf,
+    SATISFACTION_LEVELS,
+    SATISFACTION_TAGS,
+    getClientId,
+    getMyBookingIds,
+    addMyBookingId,
+    getDriverPhone,
+    getBookingStatusMeta,
+    getBookingStatusUrl,
+    getDriverTripUrl,
+    getDriverRatingUrl,
+    DriverQrModal,
+    copyTextSafe,
+    playNotificationChime,
+    canRequestBrowserNotification,
+    requestBrowserNotificationPermission,
+    showBrowserNotification
+  });
+</script>

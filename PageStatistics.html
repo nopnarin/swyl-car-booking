@@ -1,0 +1,1084 @@
+<!-- หน้า 6: สถิติและรายงานประจำเดือน (PageStatistics.html) -->
+<script type="text/babel">
+  (function() {
+    const { useState, useMemo, useRef } = React;
+    const {
+      VEHICLES,
+      THAI_MONTHS_FULL,
+      THAI_MONTHS_SHORT,
+      DAYS_TH,
+      toDateInput,
+      ChartCanvas,
+      downloadElementAsPdf,
+      Icon,
+      cn
+    } = window.SWYL;
+
+    const COLORS = ['#1E93AB', '#0F172A', '#25A5C2', '#D97706', '#6366F1', '#16A34A'];
+
+    function formatThaiBE(yearMonth, pattern) {
+      if (!yearMonth || !yearMonth.includes('-')) return yearMonth || '-';
+      const parts = yearMonth.split('-');
+      const y = Number(parts[0]);
+      const m = Number(parts[1]);
+      if (!y || !m) return yearMonth;
+      const beYear = y + 543;
+      if (pattern === 'short') {
+        return `${THAI_MONTHS_SHORT[m - 1] || ''} ${String(beYear).slice(-2)}`;
+      }
+      return `${THAI_MONTHS_FULL[m - 1] || ''} ${beYear}`;
+    }
+
+    function parseNumericDistance(b) {
+      if (b.distance !== undefined && b.distance !== null && b.distance !== '') {
+        const num = parseFloat(String(b.distance).replace(/[^\d.]/g, ''));
+        if (!isNaN(num) && num >= 0) return num;
+      }
+      if (b.startMile && b.endMile) {
+        const s = parseFloat(String(b.startMile).replace(/[^\d.]/g, ''));
+        const e = parseFloat(String(b.endMile).replace(/[^\d.]/g, ''));
+        if (!isNaN(s) && !isNaN(e) && e >= s) return e - s;
+      }
+      return 0;
+    }
+
+    function KpiCard({ title, value, meta, iconName, iconColorClass }) {
+      return (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-500">{title}</span>
+            <div className="p-2 rounded-xl bg-slate-50 shrink-0">
+              <Icon name={iconName} className={cn('w-4 h-4', iconColorClass || 'text-brand-primary')} />
+            </div>
+          </div>
+          <div>
+            <p className="text-xl md:text-2xl font-black text-slate-900 tracking-tight tabular-nums truncate">{value}</p>
+            <p className="text-xs font-medium text-slate-500 mt-1 truncate">{meta}</p>
+          </div>
+        </div>
+      );
+    }
+
+    function Statistics({ bookings = [], drivers = [], isLoading, spreadsheetUrl }) {
+      const [tab, setTab] = useState('overview');
+      const [statusScope, setStatusScope] = useState('active');
+      const [filterType, setFilterType] = useState('all');
+      const [selectedMonth, setSelectedMonth] = useState(toDateInput(new Date()).slice(0, 7));
+      const [selectedVehicle, setSelectedVehicle] = useState('');
+      const [startDate, setStartDate] = useState('');
+      const [endDate, setEndDate] = useState('');
+      const [frequencyView, setFrequencyView] = useState('weekday');
+      const [isPrinting, setIsPrinting] = useState(false);
+      const [actionError, setActionError] = useState('');
+      const reportRef = useRef(null);
+
+      // Step 1: Date & vehicle filter (used for approval breakdown)
+      const dateAndVehicleFiltered = useMemo(() => {
+        return (bookings || []).filter(b => {
+          const bStart = new Date(b.start);
+          if (isNaN(bStart.getTime())) return false;
+          if (filterType === 'month' && selectedMonth) {
+            return toDateInput(bStart).slice(0, 7) === selectedMonth;
+          }
+          if (filterType === 'vehicle' && selectedVehicle) {
+            return String(b.vehicles || '').includes(selectedVehicle);
+          }
+          if (filterType === 'custom' && startDate && endDate) {
+            const s = new Date(startDate);
+            const e = new Date(endDate);
+            e.setHours(23, 59, 59, 999);
+            return bStart >= s && bStart <= e;
+          }
+          return true;
+        });
+      }, [bookings, filterType, selectedMonth, selectedVehicle, startDate, endDate]);
+
+      // Step 2: Status scope filter
+      const filteredBookings = useMemo(() => {
+        if (statusScope === 'approved') {
+          return dateAndVehicleFiltered.filter(b => b.status === 'approved');
+        }
+        if (statusScope === 'active') {
+          return dateAndVehicleFiltered.filter(b => b.status !== 'cancelled' && b.status !== 'rejected');
+        }
+        return dateAndVehicleFiltered;
+      }, [dateAndVehicleFiltered, statusScope]);
+
+      const statusCounts = useMemo(() => {
+        let approved = 0;
+        let pending = 0;
+        let rejectedOrCancelled = 0;
+        dateAndVehicleFiltered.forEach(b => {
+          if (b.status === 'approved') approved++;
+          else if (b.status === 'cancelled' || b.status === 'rejected') rejectedOrCancelled++;
+          else pending++;
+        });
+        const total = dateAndVehicleFiltered.length;
+        const approvalRate = total > 0 ? Math.round((approved / total) * 100) : 0;
+        return { total, approved, pending, rejectedOrCancelled, approvalRate };
+      }, [dateAndVehicleFiltered]);
+
+      const summaryStats = useMemo(() => {
+        const total = filteredBookings.length;
+        let totalHours = 0;
+        let totalDistance = 0;
+        let totalPassengers = 0;
+        const vCounts = {};
+        const dCounts = {};
+
+        filteredBookings.forEach(b => {
+          const start = new Date(b.start);
+          const end = new Date(b.end);
+          const duration = Math.max(0, (end.getTime() - start.getTime()) / 3600000);
+          totalHours += duration;
+          totalDistance += parseNumericDistance(b);
+          if (b.passengers && !isNaN(Number(b.passengers))) {
+            totalPassengers += Number(b.passengers);
+          }
+          String(b.vehicles || '')
+            .split(',')
+            .map(v => v.trim())
+            .filter(Boolean)
+            .forEach(v => {
+              vCounts[v] = (vCounts[v] || 0) + 1;
+            });
+          const day = start.getDay();
+          dCounts[day] = (dCounts[day] || 0) + 1;
+        });
+
+        const topVehicle = Object.entries(vCounts).sort((a, b) => b[1] - a[1])[0];
+        const mostUsedVehicle = topVehicle ? topVehicle[0] : '-';
+        const mostUsedCount = topVehicle ? topVehicle[1] : 0;
+        const mostUsedPct = total > 0 ? Math.round((mostUsedCount / total) * 100) : 0;
+
+        const peakDayEntry = Object.entries(dCounts).sort((a, b) => b[1] - a[1])[0];
+        const peakDay = peakDayEntry ? DAYS_TH[Number(peakDayEntry[0])] : '-';
+
+        return {
+          total,
+          totalHours: Number(totalHours.toFixed(1)),
+          avgHours: total > 0 ? Number((totalHours / total).toFixed(1)) : 0,
+          totalDistance: Math.round(totalDistance),
+          totalPassengers,
+          mostUsedVehicle,
+          mostUsedCount,
+          mostUsedPct,
+          peakDay
+        };
+      }, [filteredBookings]);
+
+      const driverPerformance = useMemo(() => {
+        const driverLookup = new Map();
+        (drivers || []).forEach(d => {
+          if (d.id) driverLookup.set(d.id, d);
+          if (d.name) driverLookup.set(d.name, d);
+        });
+
+        const map = {};
+        filteredBookings.forEach(b => {
+          if (!b.driverName && !b.driverId) return;
+          const name = b.driverName || 'ไม่ระบุพนักงาน';
+          const matchedDriver = (b.driverId && driverLookup.get(b.driverId)) || driverLookup.get(name);
+          if (!map[name]) {
+            map[name] = {
+              name,
+              count: 0,
+              totalHours: 0,
+              totalDistance: 0,
+              tripRatings: [],
+              profileRating: Number(matchedDriver && matchedDriver.rating ? matchedDriver.rating : 0),
+              profileRatingCount: Number(matchedDriver && matchedDriver.ratingCount ? matchedDriver.ratingCount : 0)
+            };
+          }
+          map[name].count++;
+          const duration = Math.max(0, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 3600000);
+          map[name].totalHours += duration;
+          map[name].totalDistance += parseNumericDistance(b);
+          const ratingNum = Number(b.rating || 0);
+          if (ratingNum >= 1 && ratingNum <= 5) {
+            map[name].tripRatings.push(ratingNum);
+          }
+        });
+
+        return Object.values(map)
+          .map(v => {
+            const tripAvg = v.tripRatings.length > 0
+              ? v.tripRatings.reduce((a, c) => a + c, 0) / v.tripRatings.length
+              : 0;
+            const effectiveRating = v.profileRating > 0 ? v.profileRating : tripAvg;
+            const effectiveCount = v.profileRatingCount > 0 ? v.profileRatingCount : v.tripRatings.length;
+            return {
+              name: v.name,
+              trips: v.count,
+              totalHours: Number(v.totalHours.toFixed(1)),
+              avgDuration: Number((v.totalHours / v.count).toFixed(1)),
+              totalDistance: Math.round(v.totalDistance),
+              rating: Number(effectiveRating.toFixed(1)),
+              ratingCount: effectiveCount
+            };
+          })
+          .sort((a, b) => b.trips - a.trips);
+      }, [filteredBookings, drivers]);
+
+      const driverHighlights = useMemo(() => {
+        if (driverPerformance.length === 0) {
+          return { topTrips: null, topHours: null, topRated: null };
+        }
+        const topTrips = [...driverPerformance].sort((a, b) => b.trips - a.trips)[0];
+        const topHours = [...driverPerformance].sort((a, b) => b.totalHours - a.totalHours)[0];
+        const rated = driverPerformance.filter(d => d.rating > 0);
+        const topRated = rated.length > 0
+          ? [...rated].sort((a, b) => b.rating - a.rating || b.ratingCount - a.ratingCount)[0]
+          : null;
+        return { topTrips, topHours, topRated };
+      }, [driverPerformance]);
+
+      const vehicleStats = useMemo(() => {
+        const total = filteredBookings.length || 1;
+        return VEHICLES.map(v => {
+          const matching = filteredBookings.filter(b => String(b.vehicles || '').includes(v.name));
+          const hours = matching.reduce((sum, b) => sum + Math.max(0, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 3600000), 0);
+          const distance = matching.reduce((sum, b) => sum + parseNumericDistance(b), 0);
+          return {
+            name: v.name,
+            plate: v.plate,
+            count: matching.length,
+            hours: Number(hours.toFixed(1)),
+            distance: Math.round(distance),
+            share: Math.round((matching.length / total) * 100)
+          };
+        }).sort((a, b) => b.count - a.count);
+      }, [filteredBookings]);
+
+      const purposeStats = useMemo(() => {
+        const counts = {};
+        filteredBookings.forEach(b => {
+          const p = String(b.purpose || '');
+          let category = 'อื่นๆ';
+          if (p.includes('ราชการ') || p.includes('ประชุม') || p.includes('อบรม')) category = 'ไปราชการ / ประชุม';
+          else if (p.includes('ทัศนศึกษา') || p.includes('ดูงาน')) category = 'ทัศนศึกษา / ดูงาน';
+          else if (p.includes('รับ-ส่ง') || p.includes('รับส่ง') || p.includes('นักเรียน')) category = 'รับ-ส่งนักเรียน/บุคลากร';
+          else if (p.includes('ขนของ') || p.includes('เอกสาร') || p.includes('พัสดุ')) category = 'ขนของ / เอกสาร';
+          else if (p.includes('ค่าย') || p.includes('แข่งขัน') || p.includes('กีฬา')) category = 'กิจกรรม / แข่งขัน';
+          counts[category] = (counts[category] || 0) + 1;
+        });
+        const total = filteredBookings.length || 1;
+        return Object.entries(counts)
+          .map(([name, value]) => ({ name, value, pct: Math.round((value / total) * 100) }))
+          .sort((a, b) => b.value - a.value);
+      }, [filteredBookings]);
+
+      const dayOfWeekStats = useMemo(() => {
+        const counts = new Array(7).fill(0);
+        filteredBookings.forEach(b => {
+          counts[new Date(b.start).getDay()]++;
+        });
+        return DAYS_TH.map((name, i) => ({ name, count: counts[i] }));
+      }, [filteredBookings]);
+
+      const hourOfDayStats = useMemo(() => {
+        const counts = new Array(24).fill(0);
+        filteredBookings.forEach(b => {
+          counts[new Date(b.start).getHours()]++;
+        });
+        return counts
+          .map((count, hour) => ({ hour: `${String(hour).padStart(2, '0')}:00`, hourNum: hour, count }))
+          .filter(h => h.count > 0 || (h.hourNum >= 6 && h.hourNum <= 19));
+      }, [filteredBookings]);
+
+      const monthlyTrend = useMemo(() => {
+        const map = {};
+        filteredBookings.forEach(b => {
+          const key = toDateInput(b.start).slice(0, 7);
+          if (!map[key]) map[key] = { total: 0, approved: 0 };
+          map[key].total++;
+          if (b.status === 'approved') map[key].approved++;
+        });
+        return Object.entries(map)
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([key, val]) => ({
+            name: formatThaiBE(key, 'short'),
+            total: val.total,
+            approved: val.approved
+          }));
+      }, [filteredBookings]);
+
+      const monthlySummary = useMemo(() => {
+        const map = {};
+        filteredBookings.forEach(b => {
+          const key = toDateInput(b.start).slice(0, 7);
+          if (!map[key]) map[key] = { count: 0, approved: 0, hours: 0, distance: 0 };
+          map[key].count++;
+          if (b.status === 'approved') map[key].approved++;
+          map[key].hours += Math.max(0, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 3600000);
+          map[key].distance += parseNumericDistance(b);
+        });
+        return Object.entries(map)
+          .sort((a, b) => b[0].localeCompare(a[0]))
+          .map(([key, v]) => ({
+            month: formatThaiBE(key, 'full'),
+            count: v.count,
+            approved: v.approved,
+            totalHours: v.hours.toFixed(1),
+            avgDuration: (v.hours / v.count).toFixed(1),
+            totalDistance: Math.round(v.distance)
+          }));
+      }, [filteredBookings]);
+
+      const topDestinations = useMemo(() => {
+        const map = {};
+        filteredBookings.forEach(b => {
+          const dest = String(b.destination || '').trim();
+          if (!dest) return;
+          if (!map[dest]) map[dest] = { name: dest, count: 0 };
+          map[dest].count++;
+        });
+        return Object.values(map).sort((a, b) => b.count - a.count).slice(0, 8);
+      }, [filteredBookings]);
+
+      const topRequesters = useMemo(() => {
+        const map = {};
+        filteredBookings.forEach(b => {
+          const req = String(b.requester || '').trim();
+          if (!req) return;
+          if (!map[req]) map[req] = { name: req, count: 0, approved: 0, hours: 0 };
+          map[req].count++;
+          if (b.status === 'approved') map[req].approved++;
+          map[req].hours += Math.max(0, (new Date(b.end).getTime() - new Date(b.start).getTime()) / 3600000);
+        });
+        return Object.values(map)
+          .map(r => ({ ...r, hours: Number(r.hours.toFixed(1)) }))
+          .sort((a, b) => b.count - a.count)
+          .slice(0, 8);
+      }, [filteredBookings]);
+
+      const resetFilters = () => {
+        setStatusScope('active');
+        setFilterType('all');
+        setSelectedMonth(toDateInput(new Date()).slice(0, 7));
+        setSelectedVehicle('');
+        setStartDate('');
+        setEndDate('');
+        setActionError('');
+      };
+
+      const handleDownloadPdf = async () => {
+        setIsPrinting(true);
+        setActionError('');
+        try {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          await downloadElementAsPdf('stats-report-area', `Statistics_${toDateInput(new Date())}.pdf`);
+        } catch (err) {
+          setActionError(err.message || 'ไม่สามารถสร้างไฟล์ PDF ได้ในขณะนี้');
+        } finally {
+          setIsPrinting(false);
+        }
+      };
+
+      if (isLoading) {
+        return (
+          <div className="max-w-7xl mx-auto space-y-6 animate-pulse">
+            <div className="bg-white p-8 rounded-3xl border border-slate-200 h-40" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[1, 2, 3, 4].map(i => (
+                <div key={i} className="bg-white p-6 rounded-2xl border border-slate-200 h-28" />
+              ))}
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-8 bg-white p-8 rounded-3xl border border-slate-200 h-96" />
+              <div className="lg:col-span-4 bg-white p-8 rounded-3xl border border-slate-200 h-96" />
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div className="max-w-7xl mx-auto space-y-6">
+          {/* Control Header */}
+          <section className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+                  <Icon name="BarChart3" className="w-6 h-6" />
+                </div>
+                <div>
+                  <h2 className="text-2xl md:text-3xl font-black text-slate-900 tracking-tight">สถิติและการใช้งานรถส่วนกลาง</h2>
+                  <p className="text-sm text-slate-500 font-medium">
+                    วิเคราะห์แนวโน้มการเดินทาง ประสิทธิภาพพนักงานขับรถ และความคุ้มค่าการใช้งาน
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-100 text-slate-700 font-bold text-xs rounded-xl hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Icon name="RefreshCcw" className="w-3.5 h-3.5" />
+                  รีเซ็ตตัวกรอง
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  disabled={isPrinting || filteredBookings.length === 0}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 text-white font-bold text-xs rounded-xl hover:bg-brand-primary transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  <Icon name={isPrinting ? 'Loader2' : 'Download'} className={cn('w-3.5 h-3.5', isPrinting && 'animate-spin')} />
+                  {isPrinting ? 'กำลังสร้าง PDF...' : 'ดาวน์โหลด PDF'}
+                </button>
+              </div>
+            </div>
+
+            {/* Navigation Tabs + Filters */}
+            <div className="pt-5 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+              <div className="lg:col-span-5 space-y-1.5">
+                <span className="text-xs font-bold text-slate-500 block">มุมมองวิเคราะห์</span>
+                <div className="inline-flex w-full p-1 bg-slate-100 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setTab('overview')}
+                    className={cn(
+                      'flex-1 py-2 px-3 rounded-lg text-xs font-bold transition-colors whitespace-nowrap',
+                      tab === 'overview' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    ภาพรวมการใช้งาน
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('drivers')}
+                    className={cn(
+                      'flex-1 py-2 px-3 rounded-lg text-xs font-bold transition-colors whitespace-nowrap',
+                      tab === 'drivers' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    พนักงานขับรถ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('routes')}
+                    className={cn(
+                      'flex-1 py-2 px-3 rounded-lg text-xs font-bold transition-colors whitespace-nowrap',
+                      tab === 'routes' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    )}
+                  >
+                    เส้นทาง & ผู้ขอใช้รถ
+                  </button>
+                </div>
+              </div>
+
+              <div className="lg:col-span-2 space-y-1.5">
+                <label className="text-xs font-bold text-slate-500 block">สถานะคำขอ</label>
+                <select
+                  value={statusScope}
+                  onChange={e => setStatusScope(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none focus:border-brand-primary"
+                >
+                  <option value="active">ใช้งานจริง (ไม่รวมยกเลิก)</option>
+                  <option value="approved">เฉพาะอนุมัติแล้ว</option>
+                  <option value="all">ทุกสถานะทั้งหมด</option>
+                </select>
+              </div>
+
+              <div className="lg:col-span-2 space-y-1.5">
+                <label className="text-xs font-bold text-slate-500 block">ช่วงเวลา / รถ</label>
+                <select
+                  value={filterType}
+                  onChange={e => setFilterType(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none focus:border-brand-primary"
+                >
+                  <option value="all">ข้อมูลทั้งหมด</option>
+                  <option value="month">เลือกตามเดือน</option>
+                  <option value="vehicle">เลือกตามคันรถ</option>
+                  <option value="custom">กำหนดช่วงวันที่</option>
+                </select>
+              </div>
+
+              <div className="lg:col-span-3">
+                {filterType === 'month' && (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-500 block">เลือกเดือน</label>
+                    <input
+                      type="month"
+                      value={selectedMonth}
+                      onChange={e => setSelectedMonth(e.target.value)}
+                      className="w-full px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none focus:border-brand-primary"
+                    />
+                  </div>
+                )}
+                {filterType === 'vehicle' && (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-500 block">เลือกรถยนต์</label>
+                    <select
+                      value={selectedVehicle}
+                      onChange={e => setSelectedVehicle(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none focus:border-brand-primary"
+                    >
+                      <option value="">-- รถทุกคัน --</option>
+                      {VEHICLES.map(v => <option key={v.id} value={v.name}>{v.name}</option>)}
+                    </select>
+                  </div>
+                )}
+                {filterType === 'custom' && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-500 block">ตั้งแต่</label>
+                      <input
+                        type="date"
+                        value={startDate}
+                        onChange={e => setStartDate(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-500 block">ถึง</label>
+                      <input
+                        type="date"
+                        value={endDate}
+                        onChange={e => setEndDate(e.target.value)}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+                {filterType === 'all' && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-100 text-xs font-medium text-slate-500">
+                    แสดงสถิติ <strong className="text-slate-900 tabular-nums">{filteredBookings.length}</strong> รายการจากทั้งหมด {bookings.length} คำขอ
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {actionError && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center gap-2">
+                <Icon name="AlertCircle" className="w-4 h-4 shrink-0" />
+                <span>{actionError}</span>
+              </div>
+            )}
+          </section>
+
+          {/* Report Area */}
+          <div id="stats-report-area" ref={reportRef} className="space-y-6">
+            {filteredBookings.length === 0 ? (
+              <div className="bg-white rounded-3xl border border-slate-200 p-14 text-center space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center">
+                  <Icon name="BarChart3" className="w-7 h-7" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900">ไม่พบข้อมูลสถิติในช่วงที่เลือก</h3>
+                  <p className="text-sm text-slate-500 mt-1">ลองปรับตัวกรองช่วงเวลา รถยนต์ หรือสถานะคำขอ เพื่อดูข้อมูลสถิติ</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold hover:bg-brand-primary transition-colors"
+                >
+                  ล้างตัวกรองทั้งหมด
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* 4-Card KPI Strip */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <KpiCard
+                    title="ปริมาณคำขอในช่วงนี้"
+                    value={`${summaryStats.total.toLocaleString()} ครั้ง`}
+                    meta={`อนุมัติ ${statusCounts.approved} · รอ ${statusCounts.pending} · ยกเลิก ${statusCounts.rejectedOrCancelled}`}
+                    iconName="TrendingUp"
+                    iconColorClass="text-brand-primary"
+                  />
+                  <KpiCard
+                    title="อัตราการอนุมัติใช้งาน"
+                    value={`${statusCounts.approvalRate}%`}
+                    meta={`ผู้โดยสารรวม ${summaryStats.totalPassengers.toLocaleString()} คน · เฉลี่ย ${summaryStats.avgHours} ชม./เที่ยว`}
+                    iconName="CheckCircle2"
+                    iconColorClass="text-emerald-600"
+                  />
+                  <KpiCard
+                    title="รถที่ใช้งานสูงสุด"
+                    value={summaryStats.mostUsedVehicle}
+                    meta={`${summaryStats.mostUsedCount} ครั้ง (${summaryStats.mostUsedPct}% ของรายการ)`}
+                    iconName="Car"
+                    iconColorClass="text-amber-600"
+                  />
+                  <KpiCard
+                    title="เวลาปฏิบัติงานรวม"
+                    value={`${summaryStats.totalHours.toLocaleString()} ชม.`}
+                    meta={summaryStats.totalDistance > 0
+                      ? `ระยะทางรวม ${summaryStats.totalDistance.toLocaleString()} กม.`
+                      : `วันใช้งานหนาแน่น: วัน${summaryStats.peakDay}`}
+                    iconName="Clock"
+                    iconColorClass="text-indigo-600"
+                  />
+                </div>
+
+                {tab === 'overview' && (
+                  <div className="space-y-6">
+                    {/* Monthly Trend & Purpose Donut */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                      <div className="lg:col-span-8 bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
+                          <div>
+                            <h3 className="text-lg font-black text-slate-900">แนวโน้มการใช้งานรายเดือน</h3>
+                            <p className="text-xs text-slate-500">เปรียบเทียบคำขอทั้งหมดกับรายการที่ได้รับการอนุมัติ</p>
+                          </div>
+                          <div className="flex items-center gap-4 text-xs font-bold text-slate-600">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-sm bg-[#1E93AB]" /> ทั้งหมด
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="w-2.5 h-2.5 rounded-sm bg-[#16A34A]" /> อนุมัติแล้ว
+                            </span>
+                          </div>
+                        </div>
+                        <ChartCanvas
+                          type="line"
+                          height={290}
+                          data={{
+                            labels: monthlyTrend.map(m => m.name),
+                            datasets: [
+                              {
+                                label: 'คำขอทั้งหมด',
+                                data: monthlyTrend.map(m => m.total),
+                                borderColor: '#1E93AB',
+                                backgroundColor: 'rgba(30, 147, 171, 0.15)',
+                                fill: true,
+                                tension: 0.35,
+                                borderWidth: 3,
+                                pointRadius: 4
+                              },
+                              {
+                                label: 'อนุมัติแล้ว',
+                                data: monthlyTrend.map(m => m.approved),
+                                borderColor: '#16A34A',
+                                backgroundColor: 'transparent',
+                                fill: false,
+                                tension: 0.35,
+                                borderWidth: 2.5,
+                                pointRadius: 4
+                              }
+                            ]
+                          }}
+                          options={{
+                            plugins: { legend: { display: false } },
+                            scales: {
+                              y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: '#f1f5f9' } },
+                              x: { grid: { display: false } }
+                            }
+                          }}
+                        />
+                      </div>
+
+                      <div className="lg:col-span-4 bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-black text-slate-900">สัดส่วนวัตถุประสงค์</h3>
+                          <p className="text-xs text-slate-500">จำแนกตามภารกิจการเดินทาง</p>
+                        </div>
+                        <ChartCanvas
+                          type="doughnut"
+                          height={190}
+                          data={{
+                            labels: purposeStats.map(p => p.name),
+                            datasets: [{
+                              data: purposeStats.map(p => p.value),
+                              backgroundColor: purposeStats.map((_, i) => COLORS[i % COLORS.length]),
+                              borderWidth: 0
+                            }]
+                          }}
+                          options={{
+                            cutout: '62%',
+                            plugins: { legend: { display: false } }
+                          }}
+                        />
+                        <div className="space-y-2 pt-3 border-t border-slate-100 mt-4">
+                          {purposeStats.map((item, idx) => (
+                            <div key={item.name} className="flex items-center justify-between text-xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: COLORS[idx % COLORS.length] }} />
+                                <span className="font-semibold text-slate-700 truncate">{item.name}</span>
+                              </div>
+                              <span className="font-black text-slate-900 tabular-nums shrink-0 ml-2">
+                                {item.value} <span className="text-slate-400 font-medium">({item.pct}%)</span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Vehicle Utilization & Peak Pattern */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                      <div className="lg:col-span-6 bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                        <div className="mb-5">
+                          <h3 className="text-lg font-black text-slate-900">สถิติการใช้งานรายคัน</h3>
+                          <p className="text-xs text-slate-500">จำนวนครั้งที่ใช้งานและชั่วโมงสะสมต่อคัน</p>
+                        </div>
+                        <ChartCanvas
+                          type="bar"
+                          height={240}
+                          data={{
+                            labels: vehicleStats.map(v => v.name),
+                            datasets: [{
+                              label: 'จำนวนครั้ง',
+                              data: vehicleStats.map(v => v.count),
+                              backgroundColor: '#1E93AB',
+                              borderRadius: 8
+                            }]
+                          }}
+                          options={{
+                            indexAxis: 'y',
+                            plugins: { legend: { display: false } },
+                            scales: {
+                              x: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: '#f1f5f9' } },
+                              y: { grid: { display: false } }
+                            }
+                          }}
+                        />
+                        <div className="mt-4 pt-4 border-t border-slate-100 divide-y divide-slate-100">
+                          {vehicleStats.map(v => (
+                            <div key={v.name} className="py-2 flex items-center justify-between text-xs">
+                              <div>
+                                <span className="font-bold text-slate-800">{v.name}</span>
+                                <span className="text-slate-400 ml-2">{v.plate}</span>
+                              </div>
+                              <div className="text-right tabular-nums text-slate-600 font-semibold">
+                                <span>{v.count} ครั้ง</span>
+                                <span className="mx-1.5 text-slate-300">·</span>
+                                <span>{v.hours} ชม.</span>
+                                {v.distance > 0 && (
+                                  <>
+                                    <span className="mx-1.5 text-slate-300">·</span>
+                                    <span>{v.distance.toLocaleString()} กม.</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-6 bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
+                          <div>
+                            <h3 className="text-lg font-black text-slate-900">ช่วงเวลาการใช้งานหนาแน่น</h3>
+                            <p className="text-xs text-slate-500">วิเคราะห์ความถี่ตามวันในสัปดาห์และชั่วโมงออกเดินทาง</p>
+                          </div>
+                          <div className="inline-flex p-1 bg-slate-100 rounded-xl self-start">
+                            <button
+                              type="button"
+                              onClick={() => setFrequencyView('weekday')}
+                              className={cn(
+                                'px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap',
+                                frequencyView === 'weekday' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                              )}
+                            >
+                              รายวัน
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFrequencyView('hour')}
+                              className={cn(
+                                'px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap',
+                                frequencyView === 'hour' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                              )}
+                            >
+                              รายชั่วโมง
+                            </button>
+                          </div>
+                        </div>
+
+                        {frequencyView === 'weekday' ? (
+                          <ChartCanvas
+                            type="bar"
+                            height={310}
+                            data={{
+                              labels: dayOfWeekStats.map(d => d.name),
+                              datasets: [{
+                                label: 'จำนวนครั้ง',
+                                data: dayOfWeekStats.map(d => d.count),
+                                backgroundColor: '#6366f1',
+                                borderRadius: 8
+                              }]
+                            }}
+                            options={{
+                              plugins: { legend: { display: false } },
+                              scales: {
+                                y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: '#f1f5f9' } },
+                                x: { grid: { display: false } }
+                              }
+                            }}
+                          />
+                        ) : (
+                          <ChartCanvas
+                            type="bar"
+                            height={310}
+                            data={{
+                              labels: hourOfDayStats.map(h => h.hour),
+                              datasets: [{
+                                label: 'ออกเดินทาง (ครั้ง)',
+                                data: hourOfDayStats.map(h => h.count),
+                                backgroundColor: '#0F172A',
+                                borderRadius: 6
+                              }]
+                            }}
+                            options={{
+                              plugins: { legend: { display: false } },
+                              scales: {
+                                y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: '#f1f5f9' } },
+                                x: { grid: { display: false } }
+                              }
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Monthly Summary Table */}
+                    <section className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                      <div className="mb-5">
+                        <h3 className="text-lg font-black text-slate-900">ตารางสรุปการใช้งานรายเดือน</h3>
+                        <p className="text-xs text-slate-500">สรุปยอดคำขอ รายการอนุมัติ เวลาปฏิบัติงาน และระยะทางรวมในแต่ละเดือน</p>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-xs font-bold text-slate-500">
+                              <th className="py-3 px-4">เดือน / ปี พ.ศ.</th>
+                              <th className="py-3 px-4 text-right">คำขอทั้งหมด</th>
+                              <th className="py-3 px-4 text-right">อนุมัติแล้ว</th>
+                              <th className="py-3 px-4 text-right">เวลารวม (ชม.)</th>
+                              <th className="py-3 px-4 text-right">เฉลี่ยต่อเที่ยว</th>
+                              <th className="py-3 px-4 text-right">ระยะทางรวม</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 text-sm">
+                            {monthlySummary.map((item, idx) => (
+                              <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                                <td className="py-3.5 px-4 font-bold text-slate-900">{item.month}</td>
+                                <td className="py-3.5 px-4 text-right font-bold text-brand-primary tabular-nums">{item.count} ครั้ง</td>
+                                <td className="py-3.5 px-4 text-right font-semibold text-emerald-700 tabular-nums">{item.approved} ครั้ง</td>
+                                <td className="py-3.5 px-4 text-right font-semibold text-slate-700 tabular-nums">{item.totalHours} ชม.</td>
+                                <td className="py-3.5 px-4 text-right text-slate-600 tabular-nums">{item.avgDuration} ชม.</td>
+                                <td className="py-3.5 px-4 text-right text-slate-700 font-semibold tabular-nums">
+                                  {item.totalDistance > 0 ? `${item.totalDistance.toLocaleString()} กม.` : '-'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {tab === 'drivers' && (
+                  <div className="space-y-6">
+                    {driverPerformance.length === 0 ? (
+                      <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-slate-500 font-bold">
+                        ยังไม่มีข้อมูลการมอบหมายพนักงานขับรถในช่วงเวลาที่เลือก
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                          <KpiCard
+                            title="ปฏิบัติงานมากที่สุด"
+                            value={driverHighlights.topTrips ? driverHighlights.topTrips.name : '-'}
+                            meta={driverHighlights.topTrips ? `${driverHighlights.topTrips.trips} เที่ยว (${driverHighlights.topTrips.totalHours} ชม.)` : '-'}
+                            iconName="Users"
+                            iconColorClass="text-brand-primary"
+                          />
+                          <KpiCard
+                            title="ชั่วโมงขับขี่รวมสูงสุด"
+                            value={driverHighlights.topHours ? driverHighlights.topHours.name : '-'}
+                            meta={driverHighlights.topHours ? `รวม ${driverHighlights.topHours.totalHours} ชม. (เฉลี่ย ${driverHighlights.topHours.avgDuration} ชม./เที่ยว)` : '-'}
+                            iconName="Clock"
+                            iconColorClass="text-indigo-600"
+                          />
+                          <KpiCard
+                            title="คะแนนความพึงพอใจสูงสุด"
+                            value={driverHighlights.topRated ? driverHighlights.topRated.name : 'ยังไม่มีผลประเมิน'}
+                            meta={driverHighlights.topRated ? `★ ${driverHighlights.topRated.rating.toFixed(1)} / 5.0 จาก ${driverHighlights.topRated.ratingCount} รีวิว` : 'รอรับคะแนนประเมินจากผู้ขอใช้รถ'}
+                            iconName="Star"
+                            iconColorClass="text-amber-500"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                          <div className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                            <h3 className="text-lg font-black text-slate-900 mb-1">จำนวนเที่ยวรถที่ปฏิบัติหน้าที่</h3>
+                            <p className="text-xs text-slate-500 mb-6">เปรียบเทียบภาระงานรายบุคคล</p>
+                            <ChartCanvas
+                              type="bar"
+                              height={320}
+                              data={{
+                                labels: driverPerformance.map(d => d.name),
+                                datasets: [{
+                                  label: 'จำนวนเที่ยว',
+                                  data: driverPerformance.map(d => d.trips),
+                                  backgroundColor: '#1E93AB',
+                                  borderRadius: 8
+                                }]
+                              }}
+                              options={{
+                                indexAxis: 'y',
+                                plugins: { legend: { display: false } },
+                                scales: {
+                                  x: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: '#f1f5f9' } },
+                                  y: { grid: { display: false } }
+                                }
+                              }}
+                            />
+                          </div>
+
+                          <div className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                            <h3 className="text-lg font-black text-slate-900 mb-1">เวลาปฏิบัติงานรวมรายบุคคล (ชั่วโมง)</h3>
+                            <p className="text-xs text-slate-500 mb-6">รวมระยะเวลาออกเดินทางทั้งหมด</p>
+                            <ChartCanvas
+                              type="bar"
+                              height={320}
+                              data={{
+                                labels: driverPerformance.map(d => d.name),
+                                datasets: [{
+                                  label: 'เวลารวม (ชม.)',
+                                  data: driverPerformance.map(d => d.totalHours),
+                                  backgroundColor: '#6366f1',
+                                  borderRadius: 8
+                                }]
+                              }}
+                              options={{
+                                indexAxis: 'y',
+                                plugins: { legend: { display: false } },
+                                scales: {
+                                  x: { beginAtZero: true, grid: { color: '#f1f5f9' } },
+                                  y: { grid: { display: false } }
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <section className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                          <h3 className="text-lg font-black text-slate-900 mb-1">ตารางสรุปผลงานและคะแนนประเมินพนักงานขับรถ</h3>
+                          <p className="text-xs text-slate-500 mb-5">ข้อมูลเที่ยวรถ ระยะเวลาปฏิบัติงาน และคะแนนความพึงพอใจจากผู้รับบริการ</p>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                              <thead>
+                                <tr className="border-b border-slate-200 text-xs font-bold text-slate-500">
+                                  <th className="py-3 px-4">ชื่อพนักงานขับรถ</th>
+                                  <th className="py-3 px-4 text-right">จำนวนเที่ยว</th>
+                                  <th className="py-3 px-4 text-right">เวลารวม (ชม.)</th>
+                                  <th className="py-3 px-4 text-right">เฉลี่ย/เที่ยว</th>
+                                  <th className="py-3 px-4 text-right">ระยะทางรวม</th>
+                                  <th className="py-3 px-4 text-right">ความพึงพอใจ</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 text-sm">
+                                {driverPerformance.map((item, idx) => (
+                                  <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                                    <td className="py-3.5 px-4 font-bold text-slate-900">{item.name}</td>
+                                    <td className="py-3.5 px-4 text-right font-bold text-brand-primary tabular-nums">{item.trips} เที่ยว</td>
+                                    <td className="py-3.5 px-4 text-right font-semibold text-slate-700 tabular-nums">{item.totalHours} ชม.</td>
+                                    <td className="py-3.5 px-4 text-right text-slate-600 tabular-nums">{item.avgDuration} ชม.</td>
+                                    <td className="py-3.5 px-4 text-right text-slate-600 tabular-nums">
+                                      {item.totalDistance > 0 ? `${item.totalDistance.toLocaleString()} กม.` : '-'}
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right tabular-nums">
+                                      {item.rating > 0 ? (
+                                        <span className="font-bold text-amber-600">
+                                          ★ {item.rating.toFixed(1)} <span className="text-slate-400 font-medium">({item.ratingCount} รีวิว)</span>
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-400 text-xs">ยังไม่มีรีวิว</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </section>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {tab === 'routes' && (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <section className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                      <div className="flex items-center gap-2.5 mb-5">
+                        <Icon name="MapPin" className="w-5 h-5 text-brand-primary" />
+                        <div>
+                          <h3 className="text-lg font-black text-slate-900">จุดหมายปลายทางยอดนิยม</h3>
+                          <p className="text-xs text-slate-500">อันดับสถานที่ที่ขอใช้รถเดินทางบ่อยที่สุด</p>
+                        </div>
+                      </div>
+                      <div className="space-y-4">
+                        {topDestinations.map((dest, idx) => {
+                          const maxCnt = (topDestinations[0] && topDestinations[0].count) || 1;
+                          const pct = Math.round((dest.count / maxCnt) * 100);
+                          return (
+                            <div key={dest.name} className="space-y-1.5">
+                              <div className="flex items-center justify-between text-sm">
+                                <span className="font-bold text-slate-800 truncate pr-3">
+                                  <span className="text-slate-400 font-mono mr-2">{String(idx + 1).padStart(2, '0')}.</span>
+                                  {dest.name}
+                                </span>
+                                <span className="font-black text-slate-900 tabular-nums shrink-0">{dest.count} ครั้ง</span>
+                              </div>
+                              <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                                <div className="h-full bg-brand-primary rounded-full" style={{ width: `${pct}%` }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    <section className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+                      <div className="flex items-center gap-2.5 mb-5">
+                        <Icon name="Award" className="w-5 h-5 text-amber-600" />
+                        <div>
+                          <h3 className="text-lg font-black text-slate-900">ผู้ขอใช้รถสูงสุด</h3>
+                          <p className="text-xs text-slate-500">บุคลากรที่มีการขอใช้รถบ่อยที่สุดในช่วงเวลาที่เลือก</p>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-xs font-bold text-slate-500">
+                              <th className="py-2.5 pr-3">ชื่อผู้ขอใช้รถ</th>
+                              <th className="py-2.5 px-3 text-right">คำขอ</th>
+                              <th className="py-2.5 px-3 text-right">อนุมัติ</th>
+                              <th className="py-2.5 pl-3 text-right">เวลารวม</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 text-sm">
+                            {topRequesters.map((req, idx) => (
+                              <tr key={req.name} className="hover:bg-slate-50">
+                                <td className="py-3 pr-3 font-bold text-slate-900">
+                                  <span className="text-slate-400 font-mono text-xs mr-2">{String(idx + 1).padStart(2, '0')}.</span>
+                                  {req.name}
+                                </td>
+                                <td className="py-3 px-3 text-right font-black text-brand-primary tabular-nums">{req.count}</td>
+                                <td className="py-3 px-3 text-right font-semibold text-emerald-700 tabular-nums">{req.approved}</td>
+                                <td className="py-3 pl-3 text-right text-slate-600 tabular-nums">{req.hours} ชม.</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    window.SWYL.Statistics = Statistics;
+  })();
+</script>

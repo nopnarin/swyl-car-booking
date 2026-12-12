@@ -1,0 +1,1099 @@
+<!-- หน้า 8: ส่วนจัดการระบบสำหรับ Admin (PageAdmin.html) -->
+<script type="text/babel">
+  (function() {
+    const { useState, useEffect } = React;
+    const { gasRun, VEHICLES, toDateInput, formatThaiDate, formatTimeHM, Type3PdfModal, Icon, cn, canRequestBrowserNotification, requestBrowserNotificationPermission } = window.SWYL;
+
+    function AdminDashboard({ bookings, drivers, positionVehicles, centralVehicles, maintenanceLogs, settings, adminPin, isLoading, onRefresh }) {
+      const ReportsSection = window.SWYL.ReportsSection;
+      const [subTab, setSubTab] = useState('bookings');
+      const [search, setSearch] = useState('');
+      const [filterPending, setFilterPending] = useState(false);
+      const [assigningId, setAssigningId] = useState(null);
+      const [approvingBooking, setApprovingBooking] = useState(null);
+      const [selectedDriver, setSelectedDriver] = useState(null);
+      const [tripEditingBooking, setTripEditingBooking] = useState(null);
+      const [tripForm, setTripForm] = useState({ driverId: '', driverName: '', startMile: '', endMile: '', distance: '' });
+      const [savingTrip, setSavingTrip] = useState(false);
+      const [pdfModalBooking, setPdfModalBooking] = useState(null);
+      const [deleteTargetBooking, setDeleteTargetBooking] = useState(null);
+      const [isDeletingBooking, setIsDeletingBooking] = useState(false);
+      const [deleteError, setDeleteError] = useState('');
+      const [busyId, setBusyId] = useState(null);
+      const [canEnableDesktopNotif, setCanEnableDesktopNotif] = useState(() => canRequestBrowserNotification());
+
+      const [cfg, setCfg] = useState(settings || {
+        lineToken: '', lineGroupId: '', lineAltText: '', telegramBotToken: '', telegramChatId: '',
+        enableLine: false, enableTelegram: false, enableRequesterEmail: true, adminPin: adminPin || 'swyl2569'
+      });
+      const isCfgDirtyRef = React.useRef(false);
+      const [savingCfg, setSavingCfg] = useState(false);
+      const [testingTarget, setTestingTarget] = useState(null);
+      const [showLineToken, setShowLineToken] = useState(false);
+      const [showTelegramToken, setShowTelegramToken] = useState(false);
+      const [cfgFeedback, setCfgFeedback] = useState(null);
+      const [testEmailAddr, setTestEmailAddr] = useState('');
+      const [testingEmail, setTestingEmail] = useState(false);
+
+      const [mVehicleId, setMVehicleId] = useState(VEHICLES[0].id);
+      const [mDate, setMDate] = useState(toDateInput(new Date()));
+      const [mMile, setMMile] = useState('');
+      const [mCost, setMCost] = useState('');
+      const [mProvider, setMProvider] = useState('');
+      const [mDesc, setMDesc] = useState('');
+
+      useEffect(() => {
+        if (settings && !isCfgDirtyRef.current) {
+          setCfg(Object.assign({ enableRequesterEmail: true, lineAltText: '' }, settings));
+        }
+      }, [settings]);
+
+      useEffect(() => {
+        if (!deleteTargetBooking) return;
+        const onKeyDown = (e) => {
+          if (e.key === 'Escape' && !isDeletingBooking) {
+            setDeleteTargetBooking(null);
+            setDeleteError('');
+          }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [deleteTargetBooking, isDeletingBooking]);
+
+      const filtered = bookings.filter(b => {
+        const q = search.toLowerCase();
+        const match = !q || b.requester.toLowerCase().includes(q) || b.destination.toLowerCase().includes(q) || b.purpose.toLowerCase().includes(q);
+        if (filterPending) return match && (!b.status || b.status === 'pending');
+        return match;
+      });
+
+      const handleStatus = async (b, status) => {
+        setBusyId(b.id);
+        try {
+          const msg = `📢 แจ้งผลการจองรถ\nสถานะ: ${status === 'approved' ? '✅ อนุมัติแล้ว' : '❌ ไม่อนุมัติ'}\nผู้จอง: ${b.requester}\nจุดหมาย: ${b.destination}`;
+          const res = await gasRun('updateBookingStatus', b.id, status, msg, 'line', adminPin);
+          if (res.success) {
+            onRefresh();
+            if (res.emailNote && /permission|Authorization|send_mail/i.test(res.emailNote)) {
+              alert('อัปเดตสถานะสำเร็จ แต่ยังส่งอีเมลไม่ได้เนื่องจากยังไม่ได้อนุญาตสิทธิ์ MailApp (script.send_mail) กรุณาอัปเดต appsscript.json และรัน authorizeGoogleServices แล้ว Deploy ใหม่');
+            }
+          } else alert(res.message);
+        } catch (err) {
+          alert(err && err.message ? err.message : 'เกิดข้อผิดพลาดในการอัปเดตสถานะ');
+        } finally {
+          setBusyId(null);
+        }
+      };
+
+      const getDriverConflict = (driver, targetBooking) => {
+        return bookings.find(other =>
+          other.id !== targetBooking.id &&
+          other.status === 'approved' &&
+          ((driver.id && other.driverId === driver.id) || (driver.name && other.driverName === driver.name)) &&
+          targetBooking.start < other.end &&
+          other.start < targetBooking.end
+        ) || null;
+      };
+
+      const isDriverBusyForBooking = (driver, targetBooking) => {
+        return Boolean(getDriverConflict(driver, targetBooking));
+      };
+
+      const handleAssign = async (b, driver) => {
+        const conflict = getDriverConflict(driver, b);
+        if (conflict) {
+          alert(`ไม่สามารถมอบหมาย ${driver.name} ซ้ำได้ เนื่องจากติดภารกิจ #${conflict.id} (${conflict.destination} ${formatTimeHM(conflict.start)}-${formatTimeHM(conflict.end)} น.)`);
+          return;
+        }
+        setBusyId(b.id);
+        try {
+          const msg =
+            `🚖 มอบหมายพนักงานขับรถสมบูรณ์!\n` +
+            `เลขที่คำขอ: ${b.id}\n` +
+            `ผู้ขอใช้รถ: ${b.requester} (${b.contact})\n` +
+            `รถที่ใช้: ${b.vehicles}\n` +
+            `เส้นทาง: ${b.origin} → ${b.destination}\n` +
+            `เดินทาง: ${formatThaiDate(b.start)} ${formatTimeHM(b.start)} - ${formatThaiDate(b.end)} ${formatTimeHM(b.end)}\n` +
+            `พนักงานขับรถ: ${driver.name} (${driver.phone})`;
+          const res = await gasRun('assignDriver', b.id, driver.id, driver.name, msg, 'line', adminPin);
+          if (res.success) {
+            setAssigningId(null);
+            setApprovingBooking(null);
+            setSelectedDriver(null);
+            onRefresh();
+            if (res.emailNote && /permission|Authorization|send_mail/i.test(res.emailNote)) {
+              alert('มอบหมาย พขร. สำเร็จ แต่ยังส่งอีเมลไม่ได้เนื่องจากยังไม่ได้อนุญาตสิทธิ์ MailApp (script.send_mail) กรุณาอัปเดต appsscript.json และรัน authorizeGoogleServices แล้ว Deploy ใหม่');
+            }
+          } else {
+            alert(res.message || 'ไม่สามารถมอบหมายพนักงานขับรถได้');
+          }
+        } catch (err) {
+          alert(err && err.message ? err.message : 'เกิดข้อผิดพลาดในการมอบหมายพนักงานขับรถ');
+        } finally {
+          setBusyId(null);
+        }
+      };
+
+      const openTripEditor = (b) => {
+        setTripEditingBooking(b);
+        setTripForm({
+          driverId: b.driverId || '',
+          driverName: b.driverName || '',
+          startMile: b.startMile || '',
+          endMile: b.endMile || '',
+          distance: b.distance || ''
+        });
+      };
+
+      const handleTripMileChange = (field, val) => {
+        setTripForm(prev => {
+          const next = { ...prev, [field]: val };
+          const s = parseFloat(String(next.startMile || '').replace(/[^\d.]/g, ''));
+          const e = parseFloat(String(next.endMile || '').replace(/[^\d.]/g, ''));
+          if (!isNaN(s) && !isNaN(e) && e >= s) {
+            next.distance = String(Math.round((e - s) * 100) / 100);
+          }
+          return next;
+        });
+      };
+
+      const handleSaveTripDetails = async (e) => {
+        e.preventDefault();
+        if (!tripEditingBooking) return;
+        if (tripEditingBooking.status === 'approved' && (tripForm.driverId || String(tripForm.driverName || '').trim())) {
+          const conflict = getDriverConflict(
+            { id: tripForm.driverId, name: String(tripForm.driverName || '').trim() },
+            tripEditingBooking
+          );
+          if (conflict) {
+            alert(`ไม่สามารถเลือก ${tripForm.driverName || 'พนักงานขับรถ'} ซ้ำได้ เนื่องจากติดภารกิจ #${conflict.id} (${conflict.destination} ${formatTimeHM(conflict.start)}-${formatTimeHM(conflict.end)} น.)`);
+            return;
+          }
+        }
+        setSavingTrip(true);
+        try {
+          const res = await gasRun('updateBookingTripDetails', tripEditingBooking.id, tripForm, adminPin);
+          if (res.success) {
+            setTripEditingBooking(null);
+            alert(res.message || 'บันทึกข้อมูลเรียบร้อย');
+            onRefresh();
+          } else {
+            alert(res.message || 'บันทึกไม่สำเร็จ');
+          }
+        } catch (err) {
+          alert(err && err.message ? err.message : 'เกิดข้อผิดพลาดในการบันทึกข้อมูล');
+        } finally {
+          setSavingTrip(false);
+        }
+      };
+
+      const handleConfirmDelete = async () => {
+        if (!deleteTargetBooking || isDeletingBooking) return;
+        setIsDeletingBooking(true);
+        setDeleteError('');
+        try {
+          const res = await gasRun('deleteBooking', deleteTargetBooking.id, adminPin);
+          if (res && res.success) {
+            setDeleteTargetBooking(null);
+            onRefresh();
+          } else {
+            setDeleteError((res && res.message) || 'ไม่สามารถลบรายการจองได้');
+          }
+        } catch (err) {
+          setDeleteError(err && err.message ? err.message : 'เกิดข้อผิดพลาดในการลบรายการจอง');
+        } finally {
+          setIsDeletingBooking(false);
+        }
+      };
+
+      const sanitizeCfg = (raw) => Object.assign({}, raw, {
+        lineToken: String(raw.lineToken || '').trim(),
+        lineGroupId: String(raw.lineGroupId || '').trim(),
+        lineAltText: String(raw.lineAltText || '').trim(),
+        telegramBotToken: String(raw.telegramBotToken || '').trim().replace(/^bot(?=\d+:)/i, ''),
+        telegramChatId: String(raw.telegramChatId || '').trim(),
+        adminPin: String(raw.adminPin || '').trim()
+      });
+
+      const updateCfgField = (patch) => {
+        isCfgDirtyRef.current = true;
+        setCfg(prev => Object.assign({}, prev, patch));
+      };
+
+      const handleToggleSetting = async (field, checked, labelText) => {
+        const nextDraft = sanitizeCfg(Object.assign({}, cfg, { [field]: checked }));
+        isCfgDirtyRef.current = true;
+        setCfg(nextDraft);
+        setCfgFeedback(null);
+        try {
+          const res = await gasRun('saveNotificationSettings', nextDraft, adminPin);
+          if (res && res.success) {
+            isCfgDirtyRef.current = false;
+            if (res.settings) setCfg(Object.assign({ enableRequesterEmail: true }, res.settings));
+            setCfgFeedback({
+              type: 'success',
+              text: `${checked ? 'เปิด' : 'ปิด'}ใช้งาน ${labelText} และบันทึกลงชีต Settings เรียบร้อยแล้ว`
+            });
+            onRefresh();
+          } else {
+            setCfgFeedback({ type: 'error', text: (res && res.message) || 'บันทึกสถานะไม่สำเร็จ' });
+          }
+        } catch (err) {
+          setCfgFeedback({ type: 'error', text: err && err.message ? err.message : 'บันทึกสถานะไม่สำเร็จ' });
+        }
+      };
+
+      const handleSaveSettings = async () => {
+        const cleaned = sanitizeCfg(cfg);
+        setCfg(cleaned);
+        setSavingCfg(true);
+        setCfgFeedback(null);
+        try {
+          const res = await gasRun('saveNotificationSettings', cleaned, adminPin);
+          if (res.success) {
+            isCfgDirtyRef.current = false;
+            if (res.settings) setCfg(Object.assign({ enableRequesterEmail: true }, res.settings));
+            setCfgFeedback({ type: 'success', text: 'บันทึกการตั้งค่าลงชีต Settings เรียบร้อยแล้ว (ข้อมูลจะคงอยู่แม้รีเฟรซหน้า)' });
+            onRefresh();
+          } else {
+            setCfgFeedback({ type: 'error', text: res.message || 'บันทึกการตั้งค่าไม่สำเร็จ' });
+          }
+        } catch (err) {
+          setCfgFeedback({ type: 'error', text: err && err.message ? err.message : 'บันทึกการตั้งค่าไม่สำเร็จ' });
+        } finally {
+          setSavingCfg(false);
+        }
+      };
+
+      const handleTestNotify = async (target) => {
+        const cleaned = sanitizeCfg(
+          target === 'telegram'
+            ? Object.assign({}, cfg, { enableTelegram: true })
+            : Object.assign({}, cfg, { enableLine: true })
+        );
+        if (target === 'telegram' && (!cleaned.telegramBotToken || !cleaned.telegramChatId)) {
+          setCfgFeedback({ type: 'error', text: 'กรุณากรอก Bot Token และ Chat ID ก่อนทดสอบส่งข้อความ Telegram' });
+          return;
+        }
+        if (target === 'line' && !cleaned.lineToken) {
+          setCfgFeedback({ type: 'error', text: 'กรุณากรอก Line Token ก่อนทดสอบส่งข้อความ LINE' });
+          return;
+        }
+
+        isCfgDirtyRef.current = true;
+        setCfg(cleaned);
+        setTestingTarget(target);
+        setCfgFeedback(null);
+        try {
+          const saveRes = await gasRun('saveNotificationSettings', cleaned, adminPin);
+          if (saveRes && saveRes.success) {
+            isCfgDirtyRef.current = false;
+          }
+          const now = new Date();
+          const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+          const testedAt = `${now.getDate()} ${months[now.getMonth()]} ${now.getFullYear() + 543} เวลา ${String(now.getHours()).padStart(2, '0')}.${String(now.getMinutes()).padStart(2, '0')} น.`;
+          const testMsg = target === 'telegram'
+            ? `✅ <b>ทดสอบระบบแจ้งเตือน Telegram สำเร็จ!</b>\n\n<blockquote>🚐 <b>ระบบขอใช้รถราชการ</b>\n🏫 โรงเรียนเฉลิมพระเกียรติสมเด็จพระศรีนครินทร์ ยะลา\n📡 สถานะการเชื่อมต่อ: <b>พร้อมแจ้งเตือนอัตโนมัติ</b>\n🕒 เวลาทดสอบ: ${testedAt}</blockquote>`
+            : '✅ ทดสอบการแจ้งเตือน LINE จาก Google Apps Script สำเร็จ!';
+          const res = await gasRun('sendTestNotification', testMsg, target, adminPin, cleaned);
+          if (res && res.success) {
+            setCfgFeedback({
+              type: 'success',
+              text: saveRes && saveRes.success
+                ? `บันทึกค่าลงชีต Settings และส่งข้อความทดสอบ ${target.toUpperCase()} สำเร็จ!`
+                : `ส่งข้อความทดสอบ ${target.toUpperCase()} สำเร็จ (แต่ยังบันทึกลงชีต Settings ไม่สำเร็จ: ${(saveRes && saveRes.message) || ''})`
+            });
+            if (saveRes && saveRes.success) onRefresh();
+          } else {
+            const rawErr = String((res && res.error) || 'กรุณาตรวจสอบ Token และ Chat ID');
+            let friendlyErr = rawErr;
+            if (target === 'telegram') {
+              if (/chat not found/i.test(rawErr)) {
+                friendlyErr = 'ไม่พบ Chat ID นี้ (หากใช้แชทส่วนตัว ต้องทักบอทและกด /start ก่อน หรือหากใช้กลุ่ม ให้เชิญบอทเข้ากลุ่มและใช้ Chat ID ที่ขึ้นต้นด้วย - หรือ -100)';
+              } else if (/unauthorized/i.test(rawErr)) {
+                friendlyErr = 'Bot Token ไม่ถูกต้อง กรุณาตรวจสอบ Token จาก @BotFather อีกครั้ง';
+              }
+            }
+            setCfgFeedback({ type: 'error', text: `ส่งข้อความ ${target.toUpperCase()} ไม่สำเร็จ: ${friendlyErr}` });
+          }
+        } catch (err) {
+          setCfgFeedback({ type: 'error', text: err && err.message ? err.message : 'เกิดข้อผิดพลาดในการทดสอบส่งข้อความ' });
+        } finally {
+          setTestingTarget(null);
+        }
+      };
+
+      const handleTestEmail = async () => {
+        if (!testEmailAddr.trim()) {
+          alert('กรุณากรอกอีเมลปลายทางสำหรับทดสอบ');
+          return;
+        }
+        setTestingEmail(true);
+        try {
+          const res = await gasRun('sendTestRequesterEmail', testEmailAddr.trim(), adminPin);
+          alert(res && res.message ? res.message : (res && res.success ? 'ส่งอีเมลทดสอบสำเร็จ!' : 'ไม่สามารถส่งอีเมลทดสอบได้'));
+        } catch (err) {
+          alert(err && err.message ? err.message : 'เกิดข้อผิดพลาดในการทดสอบส่งอีเมล');
+        } finally {
+          setTestingEmail(false);
+        }
+      };
+
+      const handleAddMaintenance = async (e) => {
+        e.preventDefault();
+        const v = VEHICLES.find(x => x.id === mVehicleId);
+        const res = await gasRun('submitMaintenanceLog', {
+          vehicleId: mVehicleId,
+          vehicleName: v ? v.name : '',
+          serviceDate: new Date(mDate).toISOString(),
+          mileage: Number(mMile),
+          cost: mCost ? Number(mCost) : '',
+          provider: mProvider,
+          description: mDesc
+        }, adminPin);
+        if (res.success) {
+          setMMile(''); setMCost(''); setMProvider(''); setMDesc('');
+          onRefresh();
+        } else alert(res.message);
+      };
+
+      return (
+        <div className="max-w-6xl mx-auto space-y-6">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <h2 className="text-3xl font-black text-slate-900">ส่วนจัดการระบบ (Admin)</h2>
+            <div className="flex bg-slate-100 p-1 rounded-2xl">
+              {[
+                { id: 'bookings', label: 'รายการจอง' },
+                { id: 'settings', label: 'ตั้งค่าแจ้งเตือน' },
+                { id: 'maintenance', label: 'บำรุงรักษา' },
+                { id: 'reports', label: 'รายงาน (แบบ ๓)' }
+              ].map(t => (
+                <button key={t.id} onClick={() => setSubTab(t.id)} className={cn("px-4 py-2.5 rounded-xl text-xs font-black", subTab === t.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-500")}>
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {subTab === 'bookings' && (
+            <>
+              <div className="flex flex-wrap gap-3">
+                <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ค้นหาผู้จอง, สถานที่..." className="flex-1 min-w-[220px] px-4 py-3 rounded-2xl border border-slate-200 bg-white font-bold text-sm outline-none" />
+                <button onClick={() => setFilterPending(!filterPending)} className={cn("px-5 py-3 rounded-2xl text-xs font-black", filterPending ? "bg-amber-500 text-white" : "bg-white border border-slate-200 text-slate-700")}>
+                  {filterPending ? 'แสดงทั้งหมด' : 'เฉพาะรออนุมัติ'}
+                </button>
+                {canEnableDesktopNotif && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await requestBrowserNotificationPermission();
+                      setCanEnableDesktopNotif(canRequestBrowserNotification());
+                    }}
+                    className="px-4 py-3 rounded-2xl text-xs font-bold bg-brand-primary/10 text-brand-primary hover:bg-brand-primary hover:text-white transition-colors"
+                  >
+                    เปิดแจ้งเตือนเดสก์ท็อป
+                  </button>
+                )}
+              </div>
+
+              <div className="bg-white rounded-[2rem] shadow-lg border border-slate-100 overflow-x-auto">
+                <table className="w-full text-left min-w-[900px]">
+                  <thead className="bg-slate-50 border-b text-[11px] font-black text-slate-400 uppercase">
+                    <tr>
+                      <th className="px-5 py-4">สถานะ</th>
+                      <th className="px-5 py-4">ผู้ขอ</th>
+                      <th className="px-5 py-4">รถ / พขร.</th>
+                      <th className="px-5 py-4">จุดหมาย</th>
+                      <th className="px-5 py-4">วันเวลา</th>
+                      <th className="px-5 py-4 text-right">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y text-sm">
+                    {filtered.map(b => (
+                      <React.Fragment key={b.id}>
+                        <tr className="hover:bg-slate-50/50">
+                          <td className="px-5 py-4">
+                            <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-black", b.status === 'approved' ? "bg-emerald-100 text-emerald-700" : b.status === 'rejected' || b.status === 'cancelled' ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-700")}>
+                              {b.status === 'approved' ? 'อนุมัติแล้ว' : b.status === 'rejected' ? 'ไม่อนุมัติ' : b.status === 'cancelled' ? 'ยกเลิก' : 'รออนุมัติ'}
+                            </span>
+                          </td>
+                          <td className="px-5 py-4">
+                            <p className="font-black text-slate-900">{b.requester}</p>
+                            <p className="text-xs text-slate-400">{b.contact}</p>
+                            {b.userEmail && <p className="text-[11px] font-bold text-emerald-700 truncate max-w-[180px]">{b.userEmail}</p>}
+                          </td>
+                          <td className="px-5 py-4">
+                            <p className="font-bold text-brand-primary text-xs">{b.vehicles}</p>
+                            <p className="text-xs font-bold text-emerald-600">{b.driverName || 'ยังไม่มอบหมาย พขร.'}</p>
+                            {(b.startMile || b.endMile || b.distance) && (
+                              <p className="text-[11px] text-slate-400 font-medium mt-0.5">
+                                {b.startMile || b.endMile ? `ไมล์ ${b.startMile || '-'} → ${b.endMile || '-'}` : ''}
+                                {b.distance ? ` (${b.distance} กม.)` : ''}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-5 py-4">
+                            <p className="font-bold text-slate-800">{b.destination}</p>
+                            <p className="text-xs text-slate-400">{b.purpose}</p>
+                          </td>
+                          <td className="px-5 py-4 text-xs font-bold text-slate-600">
+                            <p>{formatThaiDate(b.start)} {formatTimeHM(b.start)}</p>
+                            <p>{formatThaiDate(b.end)} {formatTimeHM(b.end)}</p>
+                          </td>
+                          <td className="px-5 py-4 text-right space-x-1.5 whitespace-nowrap">
+                            {(!b.status || b.status === 'pending') && (
+                              <>
+                                <button disabled={busyId === b.id} onClick={() => { setApprovingBooking(b); setSelectedDriver(null); }} className="px-2.5 py-1.5 bg-emerald-50 text-emerald-600 rounded-lg text-xs font-bold hover:bg-emerald-600 hover:text-white">อนุมัติ</button>
+                                <button disabled={busyId === b.id} onClick={() => handleStatus(b, 'rejected')} className="px-2.5 py-1.5 bg-red-50 text-red-600 rounded-lg text-xs font-bold hover:bg-red-600 hover:text-white">ไม่อนุมัติ</button>
+                              </>
+                            )}
+                            {b.status === 'approved' && (
+                              <button onClick={() => setAssigningId(assigningId === b.id ? null : b.id)} className="px-2.5 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-bold hover:bg-brand-primary">มอบหมาย พขร.</button>
+                            )}
+                            <button onClick={() => openTripEditor(b)} className="px-2.5 py-1.5 bg-amber-50 text-amber-800 border border-amber-200 rounded-lg text-xs font-bold hover:bg-amber-100" title="บันทึก พขร. และเลขไมล์/ระยะทาง (อัปเดต PDF อัตโนมัติ)">พขร./ระยะทาง</button>
+                            <button onClick={() => setPdfModalBooking(b)} className="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-bold hover:bg-emerald-100">แบบ ๓ PDF</button>
+                            <button
+                              type="button"
+                              onClick={() => { setDeleteError(''); setDeleteTargetBooking(b); }}
+                              className="px-2.5 py-1.5 bg-slate-100 text-slate-600 rounded-lg text-xs font-bold hover:bg-red-600 hover:text-white transition-colors"
+                            >
+                              ลบ
+                            </button>
+                          </td>
+                        </tr>
+                        {assigningId === b.id && (
+                          <tr>
+                            <td colSpan="6" className="px-6 py-4 bg-slate-50">
+                              <p className="text-xs font-black text-slate-700 mb-3">
+                                เลือกพนักงานขับรถให้ {b.requester} (ระบบล็อก พขร. ที่มีภารกิจซ้ำช่วงเวลาเดียวกันอัตโนมัติ):
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {[...drivers]
+                                  .sort((d1, d2) => Number(isDriverBusyForBooking(d1, b)) - Number(isDriverBusyForBooking(d2, b)))
+                                  .map(d => {
+                                    const conflict = getDriverConflict(d, b);
+                                    const isBusy = Boolean(conflict);
+                                    const isCurrent = b.driverId === d.id;
+                                    return (
+                                      <button
+                                        key={d.id}
+                                        type="button"
+                                        disabled={isBusy || busyId === b.id}
+                                        onClick={() => !isBusy && handleAssign(b, d)}
+                                        className={cn(
+                                          "px-4 py-2.5 rounded-xl text-xs font-bold border text-left transition-all",
+                                          isBusy
+                                            ? "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed opacity-75"
+                                            : isCurrent
+                                              ? "bg-brand-primary text-white border-brand-primary shadow-sm"
+                                              : "bg-white border-slate-200 hover:border-brand-primary text-slate-800 shadow-sm"
+                                        )}
+                                      >
+                                        <div>{d.name} ({d.phone})</div>
+                                        {conflict ? (
+                                          <div className="text-[10px] font-black text-red-600 mt-0.5">
+                                            ติดภารกิจ #{conflict.id}: {conflict.destination} ({formatTimeHM(conflict.start)}-{formatTimeHM(conflict.end)})
+                                          </div>
+                                        ) : (
+                                          <div className={cn("text-[10px] font-bold mt-0.5", isCurrent ? "text-white/80" : "text-emerald-600")}>
+                                            {isCurrent ? 'มอบหมายอยู่ (ว่าง)' : 'ว่างพร้อมขับ'}
+                                          </div>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {subTab === 'settings' && (
+            <div className="bg-white rounded-[2.5rem] p-8 shadow-lg border border-slate-100 max-w-3xl space-y-6">
+              <h3 className="text-xl font-black text-slate-900">ตั้งค่าการแจ้งเตือน 3 ระบบ (Telegram + LINE + Email)</h3>
+
+              {cfgFeedback && (
+                <div className={cn(
+                  "p-4 rounded-2xl text-sm font-bold border",
+                  cfgFeedback.type === 'success'
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-red-50 text-red-700 border-red-200"
+                )}>
+                  {cfgFeedback.text}
+                </div>
+              )}
+
+              <div className="p-5 bg-slate-50 rounded-2xl space-y-3">
+                <div className="flex justify-between items-center gap-4">
+                  <div>
+                    <h4 className="font-black text-slate-900">1. Telegram Bot (แจ้ง Admin เมื่อมีคำขอใหม่)</h4>
+                    <p className="text-xs text-slate-400">แจ้งเตือนทันทีที่มีการบันทึกขอใช้รถเพื่ออนุมัติและมอบหมายงาน</p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      checked={Boolean(cfg.enableTelegram)}
+                      onChange={e => handleToggleSetting('enableTelegram', e.target.checked, 'Telegram Bot')}
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#0088cc]"></div>
+                  </label>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showTelegramToken ? 'text' : 'password'}
+                    value={cfg.telegramBotToken}
+                    onChange={e => updateCfgField({ telegramBotToken: e.target.value })}
+                    placeholder="Telegram Bot Token (เช่น 123456789:ABCdef...)"
+                    className="w-full px-4 py-2.5 pr-11 rounded-xl border bg-white text-sm font-bold"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTelegramToken(v => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    title={showTelegramToken ? 'ซ่อน Bot Token' : 'แสดง Bot Token'}
+                  >
+                    <Icon name={showTelegramToken ? 'EyeOff' : 'Eye'} className="w-4 h-4" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={cfg.telegramChatId}
+                  onChange={e => updateCfgField({ telegramChatId: e.target.value })}
+                  placeholder="Telegram Chat ID (เช่น 123456789 หรือกลุ่ม -100xxxxxxxxxx)"
+                  className="w-full px-4 py-2.5 rounded-xl border bg-white text-sm font-bold"
+                />
+                <p className="text-[11px] font-medium text-slate-500">
+                  คำแนะนำ: หากส่งเข้าแชทส่วนตัว ให้เปิดบอทใน Telegram แล้วกด Start (/start) ก่อน • หากส่งเข้ากลุ่ม ให้เชิญบอทเข้ากลุ่มและใช้ Chat ID ที่ขึ้นต้นด้วย - หรือ -100
+                </p>
+                <button
+                  type="button"
+                  disabled={testingTarget === 'telegram'}
+                  onClick={() => handleTestNotify('telegram')}
+                  className="px-4 py-2 rounded-xl bg-[#0088cc]/10 text-[#0088cc] hover:bg-[#0088cc] hover:text-white text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  {testingTarget === 'telegram' ? 'กำลังบันทึกและทดสอบ...' : 'บันทึกและทดสอบส่งข้อความ Telegram'}
+                </button>
+              </div>
+
+              <div className="p-5 bg-slate-50 rounded-2xl space-y-3">
+                <div className="flex justify-between items-center gap-4">
+                  <div>
+                    <h4 className="font-black text-slate-900">2. LINE Messaging API (ส่ง Flex Message เข้ากลุ่ม LINE)</h4>
+                    <p className="text-xs text-slate-400">ส่งการ์ดแจ้งเตือนแบบ Flex Message เมื่ออนุมัติและมอบหมาย พขร. แล้ว</p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      checked={Boolean(cfg.enableLine)}
+                      onChange={e => handleToggleSetting('enableLine', e.target.checked, 'LINE')}
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#00B900]"></div>
+                  </label>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showLineToken ? 'text' : 'password'}
+                    value={cfg.lineToken}
+                    onChange={e => updateCfgField({ lineToken: e.target.value })}
+                    placeholder="Channel Access Token (LINE OA Messaging API)"
+                    className="w-full px-4 py-2.5 pr-11 rounded-xl border bg-white text-sm font-bold"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLineToken(v => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    title={showLineToken ? 'ซ่อน Token' : 'แสดง Token'}
+                  >
+                    <Icon name={showLineToken ? 'EyeOff' : 'Eye'} className="w-4 h-4" />
+                  </button>
+                </div>
+                <input type="text" value={cfg.lineGroupId || ''} onChange={e => updateCfgField({ lineGroupId: e.target.value })} placeholder="LINE Group ID (C...) หรือ User ID (U...) เพื่อส่ง Flex Message" className="w-full px-4 py-2.5 rounded-xl border bg-white text-sm font-bold" />
+                <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-black text-slate-700">หัวข้อแจ้งเตือนสั้นในหน้ารายการแชท LINE (ก่อนเปิดการ์ด)</label>
+                    <span className="text-[11px] font-bold text-slate-400">แสดงตรงใต้ชื่อกลุ่ม LINE</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: 'สั้นอัตโนมัติตามสถานะ', val: '' },
+                      { label: 'มีคำขอใช้รถใหม่', val: 'มีคำขอใช้รถใหม่' },
+                      { label: 'แจ้งเตือนการขอใช้รถ', val: 'แจ้งเตือนการขอใช้รถ' },
+                      { label: 'อนุมัติและมอบหมาย พขร.', val: 'อนุมัติและมอบหมาย พขร.' },
+                      { label: 'แจ้งเตือนงานยานพาหนะ', val: 'แจ้งเตือนงานยานพาหนะ' }
+                    ].map(preset => {
+                      const active = String(cfg.lineAltText || '').trim() === preset.val;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => updateCfgField({ lineAltText: preset.val })}
+                          className={cn(
+                            'px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors',
+                            active
+                              ? 'bg-[#00B900] text-white border-[#00B900]'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                          )}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    value={cfg.lineAltText || ''}
+                    onChange={e => updateCfgField({ lineAltText: e.target.value })}
+                    placeholder="หรือพิมพ์ข้อความสั้นเอง เช่น มีคำขอใช้รถใหม่ (เว้นว่าง = แสดงข้อความสั้นตามสถานะ)"
+                    maxLength={120}
+                    className="w-full px-3.5 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-bold"
+                  />
+                  <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200/80 text-xs">
+                    <p className="text-[10px] font-bold text-slate-400 mb-0.5">ตัวอย่างที่แสดงในรายการแชท LINE:</p>
+                    <p className="font-black text-slate-800 leading-tight">งานพาหนะ สว.ยล</p>
+                    <p className="text-slate-500 font-medium truncate">
+                      {String(cfg.lineAltText || '').trim() || 'อนุมัติและมอบหมาย พขร.'}
+                    </p>
+                  </div>
+                </div>
+                <p className="text-[11px] font-medium text-slate-500">
+                  คำแนะนำ: Flex Message ต้องใช้ Channel Access Token คู่กับ Group ID หรือ User ID จากบอท LINE OA (เชิญบอทเข้ากลุ่มก่อน)
+                </p>
+                <button
+                  type="button"
+                  disabled={testingTarget === 'line'}
+                  onClick={() => handleTestNotify('line')}
+                  className="px-4 py-2 rounded-xl bg-[#00B900]/10 text-[#008c00] hover:bg-[#00B900] hover:text-white text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  {testingTarget === 'line' ? 'กำลังบันทึกและทดสอบ...' : 'บันทึกและทดสอบส่ง Flex Message LINE'}
+                </button>
+              </div>
+
+              <div className="p-5 bg-emerald-50/60 border border-emerald-100 rounded-2xl space-y-3">
+                <div className="flex justify-between items-center gap-4">
+                  <div>
+                    <h4 className="font-black text-slate-900">3. ส่งอีเมลอัตโนมัติถึงผู้ขอใช้รถ (MailApp)</h4>
+                    <p className="text-xs text-slate-500">ส่งอีเมลอัตโนมัติเมื่อส่งคำขอ อนุมัติ ไม่อนุมัติ และเมื่อมอบหมายพนักงานขับรถ (แนบลิงก์เช็กสถานะ + เบอร์โทร พขร. + PDF แบบ ๓)</p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      checked={cfg.enableRequesterEmail !== false}
+                      onChange={e => handleToggleSetting('enableRequesterEmail', e.target.checked, 'อีเมลอัตโนมัติ')}
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                  </label>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <input
+                    type="email"
+                    value={testEmailAddr}
+                    onChange={e => setTestEmailAddr(e.target.value)}
+                    placeholder="กรอกอีเมลเพื่อทดสอบส่ง (เช่น name@example.com)"
+                    className="flex-1 px-4 py-2.5 rounded-xl border bg-white text-sm font-bold"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingEmail}
+                    onClick={handleTestEmail}
+                    className="px-4 py-2.5 bg-emerald-600 text-white rounded-xl text-xs font-black hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {testingEmail ? 'กำลังส่ง...' : 'ทดสอบส่งอีเมล'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-emerald-800 font-medium">
+                  หมายเหตุ: หลังอัปเดตโค้ด กรุณาคัดลอก <code className="bg-white px-1.5 py-0.5 rounded">appsscript.json</code> ที่มีสิทธิ์ <code className="bg-white px-1.5 py-0.5 rounded">script.send_mail</code> แล้วรันฟังก์ชัน <code className="bg-white px-1.5 py-0.5 rounded">authorizeGoogleServices</code> 1 ครั้งก่อน Deploy เวอร์ชันใหม่
+                </p>
+              </div>
+
+              <div className="p-5 bg-slate-50 rounded-2xl space-y-2">
+                <label className="block text-xs font-black text-slate-500 uppercase">รหัส PIN สำหรับเข้าสู่ระบบผู้ดูแล (Admin PIN)</label>
+                <input type="text" value={cfg.adminPin || ''} onChange={e => updateCfgField({ adminPin: e.target.value })} className="w-full px-4 py-2.5 rounded-xl border bg-white text-sm font-bold" />
+              </div>
+
+              {cfgFeedback && (
+                <div className={cn(
+                  "p-4 rounded-2xl text-sm font-bold border",
+                  cfgFeedback.type === 'success'
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-red-50 text-red-700 border-red-200"
+                )}>
+                  {cfgFeedback.text}
+                </div>
+              )}
+
+              <button onClick={handleSaveSettings} disabled={savingCfg} className="w-full py-4 bg-slate-900 text-white rounded-2xl font-bold hover:bg-brand-primary disabled:opacity-50">
+                {savingCfg ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่า'}
+              </button>
+            </div>
+          )}
+
+          {subTab === 'maintenance' && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <form onSubmit={handleAddMaintenance} className="bg-white p-6 rounded-[2rem] shadow-lg border border-slate-100 space-y-4 h-fit">
+                <h3 className="text-lg font-black text-slate-900">บันทึกการซ่อมบำรุง</h3>
+                <select value={mVehicleId} onChange={e => setMVehicleId(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold">
+                  {VEHICLES.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                </select>
+                <input type="date" required value={mDate} onChange={e => setMDate(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold" />
+                <input type="number" required placeholder="เลขไมล์ (กม.)" value={mMile} onChange={e => setMMile(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold" />
+                <input type="number" placeholder="ค่าใช้จ่าย (บาท)" value={mCost} onChange={e => setMCost(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold" />
+                <input type="text" placeholder="ศูนย์บริการ/ร้านค้า" value={mProvider} onChange={e => setMProvider(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold" />
+                <textarea required placeholder="รายละเอียดการซ่อมบำรุง" value={mDesc} onChange={e => setMDesc(e.target.value)} className="w-full px-4 py-2.5 rounded-xl border bg-slate-50 text-sm font-bold" />
+                <button type="submit" className="w-full py-3 bg-slate-900 text-white rounded-xl font-bold text-sm">บันทึกรายการ</button>
+              </form>
+
+              <div className="lg:col-span-2 bg-white rounded-[2rem] shadow-lg border border-slate-100 overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50 border-b text-[11px] font-black text-slate-400 uppercase">
+                    <tr><th className="px-5 py-3">รถ</th><th className="px-5 py-3">วันที่</th><th className="px-5 py-3">เลขไมล์</th><th className="px-5 py-3">รายละเอียด</th><th className="px-5 py-3 text-right">ค่าใช้จ่าย</th></tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {maintenanceLogs.map(l => (
+                      <tr key={l.id}>
+                        <td className="px-5 py-3 font-bold">{l.vehicleName}</td>
+                        <td className="px-5 py-3 text-xs">{formatThaiDate(l.serviceDate)}</td>
+                        <td className="px-5 py-3 text-xs">{Number(l.mileage).toLocaleString()} กม.</td>
+                        <td className="px-5 py-3 text-xs">{l.description}</td>
+                        <td className="px-5 py-3 text-right font-bold">{l.cost ? `฿${Number(l.cost).toLocaleString()}` : '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {subTab === 'reports' && ReportsSection && (
+            <ReportsSection
+              bookings={bookings}
+              positionVehicles={positionVehicles}
+              centralVehicles={centralVehicles}
+              settings={settings}
+              adminPin={adminPin}
+              onRefresh={onRefresh}
+            />
+          )}
+
+          {approvingBooking && (
+            <div className="fixed inset-0 z-[110] flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" />
+              <div className="relative bg-white rounded-[2.5rem] shadow-2xl p-6 md:p-8 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+                <div className="mb-4">
+                  <span className="inline-block px-3 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-black mb-2">
+                    ขั้นตอนบังคับหลังกดอนุมัติ
+                  </span>
+                  <h3 className="text-2xl font-black text-slate-900">เลือกพนักงานขับรถ</h3>
+                  <p className="text-xs text-slate-500 font-medium mt-0.5">
+                    กรุณาเลือกพนักงานขับรถเพื่อยืนยันการอนุมัติ ระบบจะแจ้งเข้ากลุ่ม LINE และส่งอีเมลถึงผู้ขอใช้รถทันที
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 mb-4 text-xs space-y-1">
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <span className="font-black text-slate-900 text-sm">{approvingBooking.requester} ({approvingBooking.id})</span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-slate-900 text-white font-bold">{approvingBooking.vehicles}</span>
+                  </div>
+                  <p className="text-slate-600 font-bold">ปลายทาง: {approvingBooking.destination} ({approvingBooking.purpose})</p>
+                  <p className="text-brand-primary font-bold">
+                    เวลา: {formatThaiDate(approvingBooking.start)} {formatTimeHM(approvingBooking.start)} - {formatThaiDate(approvingBooking.end)} {formatTimeHM(approvingBooking.end)} น.
+                  </p>
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-3 pr-1 mb-5">
+                  {drivers.length === 0 ? (
+                    <div className="p-8 text-center bg-amber-50 rounded-2xl border border-amber-200 text-amber-800 text-sm font-bold">
+                      ยังไม่มีข้อมูลพนักงานขับรถ กรุณาเพิ่มพนักงานขับรถในหน้า "พนักงาน" ก่อนอนุมัติ
+                    </div>
+                  ) : (() => {
+                    const sortedDrivers = [...drivers].sort(
+                      (d1, d2) => Number(isDriverBusyForBooking(d1, approvingBooking)) - Number(isDriverBusyForBooking(d2, approvingBooking))
+                    );
+                    const availableCount = sortedDrivers.filter(d => !isDriverBusyForBooking(d, approvingBooking)).length;
+                    return (
+                      <>
+                        {availableCount === 0 && (
+                          <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
+                            ⚠️ พนักงานขับรถทุกคนติดภารกิจในช่วงเวลานี้หมดแล้ว (ระบบป้องกันการมอบหมายซ้ำซ้อน)
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {sortedDrivers.map(d => {
+                            const conflict = getDriverConflict(d, approvingBooking);
+                            const isBusy = Boolean(conflict);
+                            const isSelected = !isBusy && selectedDriver && selectedDriver.id === d.id;
+                            return (
+                              <button
+                                key={d.id}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => !isBusy && setSelectedDriver(d)}
+                                className={cn(
+                                  "flex items-center gap-3 p-3.5 rounded-2xl border text-left transition-all",
+                                  isBusy
+                                    ? "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed opacity-75"
+                                    : isSelected
+                                      ? "bg-slate-900 text-white border-slate-900 shadow-lg"
+                                      : "bg-white border-slate-200 hover:border-brand-primary text-slate-700"
+                                )}
+                              >
+                                <div className="w-10 h-10 rounded-xl bg-slate-100 overflow-hidden shrink-0 flex items-center justify-center">
+                                  {d.photo ? <img src={d.photo} alt={d.name} className="w-full h-full object-cover" /> : <span className="text-xs font-black text-slate-400">พขร.</span>}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-sm font-black truncate">{d.name}</p>
+                                  <p className={cn("text-xs font-bold", isSelected ? "text-slate-300" : "text-slate-400")}>{d.phone}</p>
+                                  {conflict ? (
+                                    <span className="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-red-50 text-red-600 border border-red-100">
+                                      ติดภารกิจ #{conflict.id}: {conflict.destination} ({formatTimeHM(conflict.start)}-{formatTimeHM(conflict.end)})
+                                    </span>
+                                  ) : (
+                                    <span className={cn(
+                                      "inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-black",
+                                      isSelected ? "bg-emerald-400/20 text-emerald-300" : "bg-emerald-100 text-emerald-700"
+                                    )}>
+                                      ว่างในช่วงเวลานี้
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-3 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={busyId === approvingBooking.id}
+                    onClick={() => { setApprovingBooking(null); setSelectedDriver(null); }}
+                    className="flex-1 py-3.5 bg-slate-100 text-slate-600 rounded-2xl font-bold text-sm hover:bg-slate-200"
+                  >
+                    ยกเลิก (ไม่อนุมัติตอนนี้)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedDriver || busyId === approvingBooking.id}
+                    onClick={() => selectedDriver && handleAssign(approvingBooking, selectedDriver)}
+                    className="flex-[1.5] py-3.5 bg-emerald-600 text-white rounded-2xl font-black text-sm hover:bg-emerald-700 disabled:opacity-40"
+                  >
+                    {busyId === approvingBooking.id ? 'กำลังอนุมัติและส่ง LINE...' : 'ยืนยันอนุมัติและมอบหมาย พขร.'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tripEditingBooking && (
+            <div className="fixed inset-0 z-[115] flex items-center justify-center p-4">
+              <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" onClick={() => !savingTrip && setTripEditingBooking(null)} />
+              <form onSubmit={handleSaveTripDetails} className="relative bg-white rounded-[2.5rem] shadow-2xl p-6 md:p-8 max-w-lg w-full space-y-5">
+                <div>
+                  <h3 className="text-xl font-black text-slate-900">บันทึกข้อมูล พขร. และระยะทาง</h3>
+                  <p className="text-xs text-slate-500 font-medium mt-1">
+                    {tripEditingBooking.requester} · {tripEditingBooking.destination} (#{tripEditingBooking.id})
+                  </p>
+                  <p className="text-[11px] font-bold text-emerald-700 mt-1">
+                    เมื่อบันทึก ระบบจะสร้าง PDF แบบที่ ๓ ฉบับล่าสุดเขียนทับไฟล์เดิมใน Drive อัตโนมัติ
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">พนักงานขับรถ (พขร.)</label>
+                    <select
+                      value={tripForm.driverId}
+                      onChange={e => {
+                        const dId = e.target.value;
+                        const found = drivers.find(x => x.id === dId);
+                        setTripForm(prev => ({ ...prev, driverId: dId, driverName: found ? found.name : prev.driverName }));
+                      }}
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-bold outline-none"
+                    >
+                      <option value="">-- เลือกพนักงานขับรถ --</option>
+                      {drivers.map(d => {
+                        const conflict = tripEditingBooking.status === 'approved' ? getDriverConflict(d, tripEditingBooking) : null;
+                        return (
+                          <option key={d.id} value={d.id} disabled={Boolean(conflict)}>
+                            {d.name}{conflict ? ` (ติดภารกิจ #${conflict.id} ${formatTimeHM(conflict.start)}-${formatTimeHM(conflict.end)})` : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">หรือพิมพ์ชื่อ พขร. เพิ่มเติม</label>
+                    <input
+                      type="text"
+                      value={tripForm.driverName}
+                      onChange={e => setTripForm(prev => ({ ...prev, driverName: e.target.value }))}
+                      placeholder="ชื่อพนักงานขับรถ"
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-bold outline-none"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">เลขไมล์ก่อนเดินทาง</label>
+                      <input
+                        type="text"
+                        value={tripForm.startMile}
+                        onChange={e => handleTripMileChange('startMile', e.target.value)}
+                        placeholder="เช่น 125400"
+                        className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-bold outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">เลขไมล์หลังเดินทาง</label>
+                      <input
+                        type="text"
+                        value={tripForm.endMile}
+                        onChange={e => handleTripMileChange('endMile', e.target.value)}
+                        placeholder="เช่น 125580"
+                        className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-bold outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">ระยะทางรวม (กม.)</label>
+                    <input
+                      type="text"
+                      value={tripForm.distance}
+                      onChange={e => setTripForm(prev => ({ ...prev, distance: e.target.value }))}
+                      placeholder="คำนวณอัตโนมัติจากเลขไมล์ หรือระบุเอง"
+                      className="w-full px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-bold outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={savingTrip}
+                    onClick={() => setTripEditingBooking(null)}
+                    className="flex-1 py-3 bg-slate-100 text-slate-600 rounded-2xl font-bold text-sm hover:bg-slate-200"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingTrip}
+                    className="flex-[1.5] py-3 bg-slate-900 text-white rounded-2xl font-black text-sm hover:bg-brand-primary disabled:opacity-50"
+                  >
+                    {savingTrip ? 'กำลังบันทึกและอัปเดต PDF...' : 'บันทึกและอัปเดต PDF'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {pdfModalBooking && Type3PdfModal && (
+            <Type3PdfModal
+              booking={pdfModalBooking}
+              onClose={() => setPdfModalBooking(null)}
+              onPdfUpdated={onRefresh}
+            />
+          )}
+
+          {deleteTargetBooking && (
+            <div className="fixed inset-0 z-[120] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="delete-booking-modal-title">
+              <div
+                className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity"
+                onClick={() => !isDeletingBooking && (setDeleteTargetBooking(null), setDeleteError(''))}
+              />
+              <div className="relative bg-white rounded-3xl border border-slate-200/80 shadow-2xl p-6 md:p-7 max-w-md w-full space-y-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-12 h-12 rounded-2xl bg-red-50 border border-red-100 text-red-600 flex items-center justify-center shrink-0">
+                      <Icon name="Trash2" className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h3 id="delete-booking-modal-title" className="text-lg font-black text-slate-900 leading-tight">
+                        ยืนยันการลบรายการจอง?
+                      </h3>
+                      <p className="text-xs text-slate-500 font-medium mt-0.5">
+                        ข้อมูลรายการนี้จะถูกลบถาวรและไม่สามารถกู้คืนได้
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isDeletingBooking}
+                    onClick={() => { setDeleteTargetBooking(null); setDeleteError(''); }}
+                    className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-40"
+                    aria-label="ปิดหน้าต่าง"
+                  >
+                    <Icon name="X" className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black text-slate-900 text-sm truncate">{deleteTargetBooking.requester || '-'}</span>
+                    <span className="font-mono tabular-nums font-bold text-slate-500 shrink-0">#{deleteTargetBooking.id}</span>
+                  </div>
+                  <div className="text-slate-600 font-semibold leading-relaxed">
+                    {deleteTargetBooking.vehicles || '-'} · {deleteTargetBooking.destination || '-'}
+                  </div>
+                  <div className="text-slate-500 font-medium tabular-nums">
+                    {formatThaiDate(deleteTargetBooking.start)} {formatTimeHM(deleteTargetBooking.start)} - {formatTimeHM(deleteTargetBooking.end)} น.
+                  </div>
+                </div>
+
+                {deleteError && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
+                    {deleteError}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    disabled={isDeletingBooking}
+                    onClick={() => { setDeleteTargetBooking(null); setDeleteError(''); }}
+                    className="flex-1 py-3 px-4 bg-slate-100 text-slate-700 rounded-2xl font-bold text-sm hover:bg-slate-200 transition-colors disabled:opacity-50"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDeletingBooking}
+                    onClick={handleConfirmDelete}
+                    className="flex-[1.2] py-3 px-4 bg-red-600 text-white rounded-2xl font-black text-sm hover:bg-red-700 transition-colors shadow-sm flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    {isDeletingBooking ? (
+                      <>
+                        <Icon name="Loader2" className="w-4 h-4 animate-spin" />
+                        <span>กำลังลบ...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="Trash2" className="w-4 h-4" />
+                        <span>ยืนยันลบถาวร</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    window.SWYL.AdminDashboard = AdminDashboard;
+  })();
+</script>
