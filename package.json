@@ -1,0 +1,7 @@
+{
+  "name": "swyl-car-booking-bundler",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.js"
+  }
+}
